@@ -34,6 +34,10 @@ const BACKDROP: egui::Color32 = egui::Color32::from_rgb(28, 28, 30);
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 168, 255);
 /// The cell a drag would drop into.
 const DROP_GREEN: egui::Color32 = egui::Color32::from_rgb(80, 220, 130);
+/// A border (gutter) under the pointer: light blue, so it reads as "this one will move".
+const DIVIDER_HOVER: egui::Color32 = egui::Color32::from_rgb(140, 200, 255);
+/// A border that is actively being dragged: a deeper blue, so the hover state stays distinguishable.
+const DIVIDER_DRAG: egui::Color32 = egui::Color32::from_rgb(70, 150, 255);
 /// Success text.
 const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(120, 220, 150);
 /// Warning text.
@@ -1766,7 +1770,7 @@ impl CollageApp {
     ///
     /// # What it does
     /// Each divider gets a small interaction area around its gutter strip (inflated so a 4 mm gap
-    /// stays easy to grab when the page is scaled down). Hovering fills the strip grey via the
+    /// stays easy to grab when the page is scaled down). Hovering fills the strip light blue via the
     /// returned index and shows a resize cursor; starting a drag there begins a resize.
     ///
     /// # How to use
@@ -1774,7 +1778,7 @@ impl CollageApp {
     /// screen-space strips for the current frame.
     ///
     /// # Output
-    /// `Some(index)` of the divider under the cursor (for the grey fill), and may set `self.resize`.
+    /// `Some(index)` of the divider under the cursor (for the blue fill), and may set `self.resize`.
     fn handle_divider_interactions(
         &mut self,
         ui: &mut egui::Ui,
@@ -1815,12 +1819,12 @@ impl CollageApp {
         hovered
     }
 
-    /// Fill the hovered or dragged border with grey.
+    /// Fill the hovered or dragged border with light blue.
     ///
     /// # What it does
-    /// Paints the gutter strip in grey — light grey while merely hovered, darker while it is being
-    /// dragged — so it is obvious which border will move. The strip is the real gap between two
-    /// cells, so no photo pixels are covered.
+    /// Paints the gutter strip in blue — light blue while merely hovered, a deeper blue while it is
+    /// being dragged — so it is obvious which border will move. The strip is the real gap between
+    /// two cells, so no photo pixels are covered.
     ///
     /// # How to use
     /// Called from [`Self::canvas_ui`] after the photos are painted.
@@ -1846,9 +1850,9 @@ impl CollageApp {
         };
 
         let colour = if dragged.is_some() {
-            egui::Color32::from_gray(150)
+            DIVIDER_DRAG
         } else {
-            egui::Color32::from_gray(190)
+            DIVIDER_HOVER
         };
         painter.rect_filled(*strip, 0.0, colour);
     }
@@ -3033,7 +3037,7 @@ impl CollageApp {
             self.layout
                 .dividers((canvas_w, canvas_h), self.margin_px(), self.gutter_px());
         // Hit areas are inflated a few pixels along the drag axis so a thin gap stays grabbable on a
-        // scaled-down page; the grey fill itself uses the real strip so no photo pixels are hidden.
+        // scaled-down page; the blue fill itself uses the real strip so no photo pixels are hidden.
         let divider_strips: Vec<egui::Rect> = dividers
             .iter()
             .map(|divider| {

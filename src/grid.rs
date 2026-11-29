@@ -292,7 +292,7 @@ pub struct Divider {
     pub path: Vec<bool>,
     /// Direction of the gutter.
     pub axis: Axis,
-    /// The gutter strip itself — the band the user hovers over and that gets filled in grey.
+    /// The gutter strip itself — the band the user hovers over and that gets filled in blue.
     pub strip: Slot,
     /// The rectangle the split divides, used to turn a pointer position into a ratio.
     pub area: Slot,
@@ -993,7 +993,7 @@ fn flatten_node(node: &Node, rect: Slot, gutter: u32, slots: &mut [Slot]) {
 /// # What it does
 /// For each split: computes the two child rectangles, then reports the *gap* between them as the
 /// strip. That strip is exactly the white band the user sees, which makes it the natural hover
-/// target and the thing to paint grey.
+/// target and the thing to paint blue.
 ///
 /// # Output
 /// Appends to `out`, recursively, with `path` describing how to reach each split.

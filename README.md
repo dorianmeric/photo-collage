@@ -29,7 +29,7 @@ The app with ten photos on an A4 portrait page:
 
 ![PhotoCollage showing ten photos arranged in an A4 portrait collage](assets/screenshot.png)
 
-**Dragging a border.** Hovering a gutter fills it grey; dragging re-flows the two sides while you
+**Dragging a border.** Hovering a gutter fills it light blue; dragging re-flows the two sides while you
 hold the button, and the new split locks in on release. ([full-quality webm](assets/border-resize.webm))
 
 ![Dragging the border between two photos](assets/border-resize.gif)
@@ -71,7 +71,7 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
 - **Swap two photos** — hover one, press the **⇄** button and drag onto the other: the grid previews
   the swap under the cursor and applies it on release. Clicking one photo and then another also
   works, and dropping on empty space cancels cleanly.
-- **Resize the borders** — hover a border between two photos and it fills in grey with a resize
+- **Resize the borders** — hover a border between two photos and it fills in light blue with a resize
   cursor; drag it and the rest of the grid re-flows live (the two sides grow/shrink, everything
   still tiles, no cell can be crushed below 8%), then it locks in on release. Escape cancels.
 - **White or black borders** — the page behind the photos (the gutters and the margin) is a solid
@@ -132,7 +132,7 @@ photo-collage photos/*.jpg
 3. Prefer clicking to swap? Click one photo, then another; click the same one again to clear.
 4. **Right-click** a photo for *Reset framing* and *Delete photo*; **Delete** on the keyboard removes
    the selected photo.
-5. **Resize a border** — hover the gap between two photos: it turns grey and the cursor becomes a
+5. **Resize a border** — hover the gap between two photos: it turns light blue and the cursor becomes a
    resize arrow. Drag it to move that border; the photos on both sides and the rest of the grid
    re-flow while you hold the button, and the new geometry is locked in when you release.
    Escape (or losing focus) puts the border back.
@@ -278,7 +278,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 1. `grid::build_node` recursively cuts the printable area, alternating direction by aspect and
    jittering the cut point for 4+ photos, and keeps every cut as a `Node` tree.
 2. Slots and photos are sorted by aspect ratio and zipped, producing `assignment[slot] = photo`.
-3. Each cut is a draggable `Divider`: hovering its gutter strip fills it grey, and dragging writes a
+3. Each cut is a draggable `Divider`: hovering its gutter strip fills it light blue, and dragging writes a
    new `ratio` into that split and calls `Layout::reflow`, which re-derives every rectangle from the
    tree (only the subtrees below the dragged split change, and the page stays tiled).
 4. The preview draws textures through UV bounds from `render::compute_crop_uv` — the same maths
