@@ -2150,7 +2150,8 @@ impl CollageApp {
             .set_title("Export the collage")
             .set_file_name(&file_name)
             .add_filter("JPEG (print quality)", &["jpg", "jpeg"])
-            .add_filter("PNG (lossless)", &["png"]);
+            .add_filter("PNG (lossless)", &["png"])
+            .add_filter("AVIF (smallest)", &["avif"]);
         if let Some(directory) = suggested.parent() {
             dialog = dialog.set_directory(directory);
         }
@@ -4142,8 +4143,8 @@ fn format_path(path: &Path) -> String {
 /// Normalize a path returned by the native save dialog to a format the writer supports.
 ///
 /// # What it does
-/// The save dialog lets the user type anything, but [`render::save_image`] only writes JPEG and
-/// PNG (it picks the encoder from the extension). Keeping, say, `collage.webp` would silently
+/// The save dialog lets the user type anything, but [`render::save_image`] only writes JPEG, PNG
+/// and AVIF (it picks the encoder from the extension). Keeping, say, `collage.webp` would silently
 /// write JPEG bytes under a misleading name, so anything unrecognised becomes `.jpg` — the same
 /// rule the CLI applies.
 ///
@@ -4153,8 +4154,8 @@ fn format_path(path: &Path) -> String {
 /// ```
 ///
 /// # Output
-/// The original path when it ends in `.jpg`/`.jpeg`/`.png`, otherwise the same path with its
-/// extension replaced by `jpg` (a warning is logged when the name had to change).
+/// The original path when it ends in `.jpg`/`.jpeg`/`.png`/`.avif`, otherwise the same path with
+/// its extension replaced by `jpg` (a warning is logged when the name had to change).
 fn ensure_image_extension(path: PathBuf) -> PathBuf {
     let supported = path
         .extension()
@@ -4162,7 +4163,7 @@ fn ensure_image_extension(path: PathBuf) -> PathBuf {
         .map(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png"
+                "jpg" | "jpeg" | "png" | "avif"
             )
         })
         .unwrap_or(false);
@@ -4172,7 +4173,7 @@ fn ensure_image_extension(path: PathBuf) -> PathBuf {
     } else {
         let normalized = path.with_extension("jpg");
         warn!(
-            "{} is not a JPEG or PNG name; exporting as {}",
+            "{} is not a JPEG, PNG or AVIF name; exporting as {}",
             path.display(),
             normalized.display()
         );

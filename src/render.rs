@@ -7,10 +7,14 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use image::codecs::avif::AvifEncoder;
 use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::imageops::{FilterType, replace};
 use image::metadata::Orientation;
-use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Rgb, RgbImage};
+use image::{
+    DynamicImage, ExtendedColorType, GenericImageView, ImageDecoder, ImageEncoder, ImageReader, Rgb,
+    RgbImage,
+};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -485,11 +489,31 @@ pub fn render_collage(
     }
 }
 
-/// Write the finished page to disk as JPEG or PNG.
+/// JPEG quality (1-100) used for `.jpg`/`.jpeg` exports.
+const JPEG_QUALITY: u8 = 95;
+
+/// AVIF quality (1-100) used for `.avif` exports.
+///
+/// AVIF is roughly ten times more efficient than JPEG, so 90 lands near a quality-95 JPEG in
+/// apparent sharpness while staying far smaller. It is still lossy — use `.png` when every pixel
+/// must survive.
+const AVIF_QUALITY: u8 = 90;
+
+/// AVIF encoder speed (1-10, 10 fastest). 6 keeps a 300 PPI A4 page to a few seconds on a
+/// desktop while still compressing well; the encoder is multithreaded.
+const AVIF_SPEED: u8 = 6;
+
+/// Write the finished page to disk as JPEG, PNG or AVIF.
 ///
 /// # What it does
-/// Picks the encoder from the file extension: `.png` is written losslessly, everything else as
-/// JPEG at quality 95 with the pixel density tagged so printers lay it out at the requested size.
+/// Picks the encoder from the file extension:
+///
+/// * `.png` — lossless, for archiving or further editing;
+/// * `.avif` — lossy AVIF at quality [`AVIF_QUALITY`], the smallest option by far, for sharing
+///   and web use;
+/// * anything else — JPEG at quality [`JPEG_QUALITY`] with the pixel density tagged so printers
+///   lay it out at the requested size. Only JPEG carries that tag; PNG and AVIF are written without
+///   a DPI hint, so use JPEG when the print size matters.
 ///
 /// The page is encoded into a sibling `<name>.part` file and renamed into place only after the
 /// encoder succeeds, so a failed export can never truncate a collage that was already there.
@@ -503,27 +527,21 @@ pub fn render_collage(
 /// # Output
 /// The number of bytes written, or a reason string for the UI/log.
 pub fn save_image(image: &RgbImage, path: &Path, dpi: u32) -> Result<u64, String> {
-    let is_png = path
+    let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
-        .map(|extension| extension.eq_ignore_ascii_case("png"))
-        .unwrap_or(false);
+        .map(|extension| extension.to_ascii_lowercase())
+        .unwrap_or_default();
 
     // Encode next to the destination (same filesystem, so the rename is atomic) and only then
     // swap it in.
     let temporary = temporary_sibling(path);
-    let encoded = if is_png {
-        image
+    let encoded = match extension.as_str() {
+        "png" => image
             .save_with_format(&temporary, image::ImageFormat::Png)
-            .map_err(|err| format!("cannot write PNG ({err})"))
-    } else {
-        let file = File::create(&temporary).map_err(|err| format!("cannot create file ({err})"))?;
-        let mut encoder = JpegEncoder::new_with_quality(file, 95);
-        // JPEG density tags are 16-bit; DPI is validated to <= 1200 by the CLI.
-        encoder.set_pixel_density(PixelDensity::dpi(dpi.min(u16::MAX as u32) as u16));
-        encoder
-            .encode_image(image)
-            .map_err(|err| format!("cannot write JPEG ({err})"))
+            .map_err(|err| format!("cannot write PNG ({err})")),
+        "avif" => save_avif(image, &temporary),
+        _ => save_jpeg(image, &temporary, dpi),
     };
 
     if let Err(reason) = encoded {
@@ -540,6 +558,47 @@ pub fn save_image(image: &RgbImage, path: &Path, dpi: u32) -> Result<u64, String
     std::fs::metadata(path)
         .map(|metadata| metadata.len())
         .map_err(|err| format!("file was written but cannot be inspected ({err})"))
+}
+
+/// Encode the page as AVIF into `path`.
+///
+/// # What it does
+/// Runs the pure-Rust AV1 encoder from the [`image`] crate. The encoded bytes are built in memory
+/// first: [`AvifEncoder::write_image`] consumes the writer, so a buffered file handle could not be
+/// flushed or checked afterwards, and a few megabytes of scratch space is cheap insurance against
+/// a silently truncated AVIF.
+///
+/// # Output
+/// `Ok(())` once the file is on disk, or a reason string.
+fn save_avif(image: &RgbImage, path: &Path) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    AvifEncoder::new_with_speed_quality(&mut bytes, AVIF_SPEED, AVIF_QUALITY)
+        .write_image(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            ExtendedColorType::Rgb8,
+        )
+        .map_err(|err| format!("cannot write AVIF ({err})"))?;
+    std::fs::write(path, &bytes).map_err(|err| format!("cannot write AVIF ({err})"))
+}
+
+/// Encode the page as JPEG into `path`, tagging the pixel density.
+///
+/// # What it does
+/// Quality [`JPEG_QUALITY`], with the DPI written into the JFIF density fields so a print shop
+/// lays the page out at the requested physical size.
+///
+/// # Output
+/// `Ok(())` once the file is on disk, or a reason string.
+fn save_jpeg(image: &RgbImage, path: &Path, dpi: u32) -> Result<(), String> {
+    let file = File::create(path).map_err(|err| format!("cannot create file ({err})"))?;
+    let mut encoder = JpegEncoder::new_with_quality(file, JPEG_QUALITY);
+    // JPEG density tags are 16-bit; DPI is validated to <= 1200 by the CLI.
+    encoder.set_pixel_density(PixelDensity::dpi(dpi.min(u16::MAX as u32) as u16));
+    encoder
+        .encode_image(image)
+        .map_err(|err| format!("cannot write JPEG ({err})"))
 }
 
 /// Build the temporary sibling path used by [`save_image`] (`collage.jpg` → `collage.jpg.part`).
@@ -755,7 +814,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let page = RgbImage::from_pixel(40, 30, Rgb([1, 2, 3]));
 
-        for name in ["page.jpg", "page.png"] {
+        for name in ["page.jpg", "page.png", "page.avif"] {
             let path = dir.join(name);
             let bytes = save_image(&page, &path, 300).unwrap();
             assert!(bytes > 0, "{name} should not be empty");
@@ -766,6 +825,26 @@ mod tests {
             );
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    /// `.avif` must produce a real AVIF container (an ISO-BMFF `ftyp` box with the `avif` brand),
+    /// not JPEG bytes under an AVIF name.
+    #[test]
+    fn save_image_writes_avif() {
+        let dir = std::env::temp_dir().join("pcs-avif-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = RgbImage::from_pixel(64, 48, Rgb([12, 200, 240]));
+
+        let path = dir.join("page.avif");
+        let bytes = save_image(&page, &path, 300).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, written.len() as u64);
+        assert!(written.len() > 16, "{} bytes is too small", written.len());
+        assert_eq!(&written[4..8], b"ftyp", "not an ISO-BMFF container");
+        assert_eq!(&written[8..12], b"avif", "not the AVIF brand");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only quarter turns that are odd change the shape a photo presents.
