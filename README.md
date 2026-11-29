@@ -10,11 +10,11 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 **US Letter**, **16:9** and **Square**, portrait or landscape.
 
 ```
-+---------------------------+            Drag one photo onto another to swap them.
-|  +-------+  +------+      |            The grid shows the result while you hold,
-|  |  hero |  |      |  +--+|            and only commits when you release.
-|  |       |  +------+  |  ||
-|  |       |  +------+  +--+|
++---------------------------+            Hover a photo for its three buttons:
+|  +-------+  +------+      |              ⇄  swap with another photo
+|  |  hero |  |      |  +--+|              🔍 zoom inside the frame
+|  |       |  +------+  |  ||              ✥  move inside the frame
+|  |       |  +------+  +--+|            Press and hold a button, drag, release.
 |  +-------+  |      |      |
 |  +-------------+  +--+    |
 |  |             |  |  |    |
@@ -31,16 +31,20 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 - **Add photos by dragging them in** — drop files (or a whole folder) from Explorer/Finder onto the
   window. They are *added* to the collage: each new photo takes half of the largest cell, so the
   photos already placed keep their cells and their framing.
-- **Frame each photo freely** — click a photo to select it, then drag its four white corner handles
-  to zoom (up to 8×) and drag the photo itself to pan it inside its frame. Only the photo inside the
-  frame changes; the grid never does. Escape cancels a framing gesture mid-drag, and
+- **A visible button for every gesture** — hovering a photo shows three buttons over it: **⇄** to swap
+  it with another photo, a **magnifier** to zoom it inside its frame, and a **four-way arrow** to move
+  it inside its frame. Press and hold the button, drag, release. Nothing is started by dragging on a
+  photo body, so the three actions can't be confused with each other.
+- **Zoom and pan inside the frame** — the magnifier zooms up to 8× (drag up to zoom in, down to zoom
+  out) and the arrows slide the photo within its frame (limited to the photo's own edges). Only the
+  picture inside the cell changes; the grid never does. Escape cancels a gesture mid-drag, and
   right-click → *Reset framing* puts the photo back to centred.
 - **Remove a photo** — select it and press **Delete** (or right-click → *Delete photo*). That cell is
   pruned out of the layout and its neighbour takes the space, so the collage becomes one photo
   smaller without being re-randomised.
-- **Swap by drag-and-drop or click** — drag a photo onto another one to see the swap previewed
-  live under the cursor and applied on release; or click two photos in turn. Dropping on empty
-  space cancels cleanly.
+- **Swap two photos** — hover one, press the **⇄** button and drag onto the other: the grid previews
+  the swap under the cursor and applies it on release. Clicking one photo and then another also
+  works, and dropping on empty space cancels cleanly.
 - **Resize the borders** — hover a border between two photos and it fills in grey with a resize
   cursor; drag it and the rest of the grid re-flows live (the two sides grow/shrink, everything
   still tiles, no cell can be crushed below 8%), then it locks in on release. Escape cancels.
@@ -86,11 +90,14 @@ photo-collage-script photos/*.jpg
 1. **Select Photos** — pick 6–12 images (jpg, jpeg, png, webp, tif, tiff); a grid appears
    immediately. You can also **drop files or folders onto the window** at any time to add more
    photos without losing the current grid.
-2. **Drag** one photo onto another: the target cell lights up green, both cells preview the
-   swapped result while you hold the button, and the swap is committed on release. Dropping on
-   empty space cancels.
-3. Prefer clicking? Click one photo, then another; click the same one again to clear.
-4. **Right-click** any photo to cycle its crop anchor.
+2. **Hover a photo** and three buttons appear over it. Press and hold the one you want, then drag:
+   **⇄** swaps it with the photo you drop it on (the target lights up green and both cells preview
+   the result), the **magnifier** zooms (drag up = closer, down = further), the **four-way arrow**
+   moves the photo inside its frame. The status bar names the result; releasing locks it in and
+   Escape cancels.
+3. Prefer clicking to swap? Click one photo, then another; click the same one again to clear.
+4. **Right-click** a photo for *Reset framing* and *Delete photo*; **Delete** on the keyboard removes
+   the selected photo.
 5. **Resize a border** — hover the gap between two photos: it turns grey and the cursor becomes a
    resize arrow. Drag it to move that border; the photos on both sides and the rest of the grid
    re-flow while you hold the button, and the new geometry is locked in when you release.
@@ -230,8 +237,9 @@ single `Layout::swap` call.
 - Framing belongs to the *cell*, not the photo: swapping two photos keeps each cell's framing.
 - Dropped folders are scanned one level deep for images; dropping while a load/export is running is
   refused with a message, so drop again once it finishes.
-- Gestures, in one place: drag a cell = swap (pan when that cell is selected), drag a border =
-  resize, drag a corner handle of the selected cell = zoom, Delete = remove the selected photo.
+- Gestures, in one place: hover a photo and press its **⇄** button to swap, its **magnifier** to zoom
+  or its **four-way arrow** to move the photo inside its frame; drag a border to resize; click to
+  select; Delete to remove. Dragging on a photo body does nothing, by design.
 - Changing paper settings (format, orientation, margin, gap, PPI) or rerolling the grid discards
   manual swaps *and* manual border resizes.
 - A dragged border can shrink a side to 8% of its split but no further, so a grid can't be

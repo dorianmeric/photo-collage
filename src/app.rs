@@ -96,15 +96,13 @@ struct CropDrag {
 /// Which framing gesture is running, plus the state that makes it relative to where it started.
 #[derive(Clone, Copy, Debug)]
 enum CropDragKind {
-    /// Dragging a corner handle: zoom scales with the pointer's distance from the cell centre.
-    Zoom {
+    /// Dragging the magnifier button: vertical pointer travel drives the zoom.
+    IconZoom {
         start_zoom: f32,
-        start_distance: f32,
-        centre: egui::Pos2,
-        /// Framing before the gesture, restored if it is aborted.
+        start_pointer: egui::Pos2,
         start_crop: Crop,
     },
-    /// Dragging the photo itself: pan follows the pointer, limited to the available slack.
+    /// Dragging the move button: pan follows the pointer, limited to the available slack.
     Pan {
         start_pointer: egui::Pos2,
         start_pan: (f32, f32),
@@ -114,6 +112,26 @@ enum CropDragKind {
         start_crop: Crop,
     },
 }
+
+/// The three action buttons drawn over the hovered photo.
+///
+/// Order matters: `buttons[0]` is swap, `buttons[1]` is zoom, `buttons[2]` is move.
+#[derive(Clone, Copy, Debug)]
+struct IconStrip {
+    /// Cell the buttons belong to.
+    slot: usize,
+    /// Button rectangles in screen space, in display order.
+    buttons: [egui::Rect; 3],
+    /// Which button the pointer is over, if any (for the highlight).
+    hovered: Option<usize>,
+}
+
+/// Icon button size in points (the square the glyph is drawn in).
+const ICON_SIZE: f32 = 22.0;
+/// Gap between the three buttons.
+const ICON_GAP: f32 = 6.0;
+/// Padding around the buttons inside their strip.
+const ICON_PAD: f32 = 4.0;
 
 /// Severity of the one-line status message.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -345,8 +363,8 @@ impl CollageApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
         let mut status = if config.photos.is_empty() {
-            Status::info("Select 6–12 photos to begin. Drag one photo onto another to swap them.")
-                .with_hint("Right-click a photo to change which part of it is kept.")
+            Status::info("Select 6–12 photos to begin, then hover a photo for its action buttons.")
+                .with_hint("⇄ swaps two photos, the magnifier zooms, the arrows move the photo in its frame.")
         } else {
             Status::info(format!("Loading {} photo(s) …", config.photos.len()))
         };
@@ -818,7 +836,7 @@ impl CollageApp {
         if failed == 0 {
             info!("loaded {ok} photo(s)");
             self.status = Status::success(format!("Loaded {ok} photo(s).")).with_hint(
-                "Drag one photo onto another to swap them; right-click to change its crop.",
+                "Hover a photo: ⇄ swaps it with another, the magnifier zooms, the arrows move it in frame.",
             );
         } else {
             warn!("loaded {ok} photo(s), skipped {failed}");
@@ -1030,7 +1048,7 @@ impl CollageApp {
             self.orientation.slug()
         );
         self.status = Status::info(format!(
-            "{} photos arranged at {} ppi ({}×{} px). Drag one onto another to swap; right-click to change the crop.",
+            "{} photos arranged at {} ppi ({}×{} px). Hover a photo for its ⇄ / zoom / move buttons.",
             self.photos.len(),
             self.dpi,
             canvas_w,
@@ -1083,7 +1101,7 @@ impl CollageApp {
                 self.selection = Some(slot);
                 debug!("selected cell {}", slot + 1);
                 self.status = Status::info(format!(
-                    "Cell {} selected — click another cell to swap, or drag one photo onto another.",
+                    "Cell {} selected — click another cell to swap, or use its ⇄ button to drag it there.",
                     slot + 1
                 ));
             }
@@ -1772,7 +1790,7 @@ impl CollageApp {
         for (index, line) in [
             "Click 'Select Photos' to choose 6–12 images.",
             "…or drag photo files (or a folder) from Explorer onto this window.",
-            "Drag one photo onto another to swap them.",
+            "Hover a photo for its action buttons: ⇄ swap, magnifier zoom, arrows move.",
             "Click a photo, then drag its corners to zoom or its body to move it inside the frame.",
             "Select a photo and press Delete to remove it from the collage.",
         ]
@@ -1830,19 +1848,8 @@ impl CollageApp {
                 egui::Stroke::new(3.0, ACCENT),
                 egui::StrokeKind::Inside,
             );
-            // Corner handles: drag any of them to zoom the photo inside this cell.
-            for handle in corner_handles(*rect) {
-                painter.rect_filled(handle, 2.0, egui::Color32::WHITE);
-                painter.rect_stroke(
-                    handle,
-                    2.0,
-                    egui::Stroke::new(2.0, ACCENT),
-                    egui::StrokeKind::Inside,
-                );
-            }
         }
 
-        // Drag source + drop target outlines.
         if let Some(drag) = &self.drag {
             if let Some(rect) = slot_rects.get(drag.source) {
                 painter.rect_stroke(
@@ -2307,18 +2314,25 @@ impl CollageApp {
     /// Process clicks, right-clicks and drags for every visible cell.
     ///
     /// # What it does
-    /// Allocates one interaction per cell, then routes the results to the click handler, the
-    /// crop-cycle, or the drag state machine. Kept in one place so the three interactions can be
-    /// reasoned about together (and so a drag can always win over a click).
+    /// Allocates one interaction per cell, then routes the results to selection, the right-click
+    /// menu, and the three action buttons that appear over the hovered cell
+    /// (swap / zoom / move). The body of a photo no longer starts a gesture, so there is exactly one
+    /// way to do each thing and the gestures can't be confused with each other.
     ///
     /// # How to use
-    /// Called from [`Self::canvas_ui`] only while no background job is running.
+    /// Called from [`Self::canvas_ui`] only while no background job or gesture is running.
     ///
     /// # Output
-    /// May change `selection`, `drag`, `layout.crop` or the photo assignment.
-    fn handle_slot_interactions(&mut self, ui: &mut egui::Ui, slot_rects: &[egui::Rect]) {
+    /// May change `selection`, `drag`, `crop_drag` or the photo assignment, and returns the icon
+    /// strip that should be painted on top of the photos.
+    fn handle_slot_interactions(
+        &mut self,
+        ui: &mut egui::Ui,
+        slot_rects: &[egui::Rect],
+        canvas_rect: egui::Rect,
+    ) -> Option<IconStrip> {
         let mut clicked = None;
-        let mut drag_started = None;
+        let mut hovered = None;
 
         for (index, slot_rect) in slot_rects.iter().enumerate() {
             let response = ui.interact(
@@ -2330,31 +2344,15 @@ impl CollageApp {
             if response.clicked() {
                 clicked = Some(index);
             }
-            if response.drag_started() {
-                drag_started = Some(index);
+            if response.hovered() {
+                hovered = Some(index);
             }
 
-            // Hover feedback: a corner of the *selected* cell zooms, the body of it pans, anything
-            // else swaps. Read from the pointer position rather than registering four extra
-            // widgets, so the gesture decision can never be stolen by an overlapping hit area.
-            if response.hovered() && self.drag.is_none() && self.crop_drag.is_none() {
-                let pointer = ui.ctx().pointer_latest_pos();
-                let over_corner = self.selection == Some(index)
-                    && pointer.is_some_and(|position| {
-                        corner_handles(*slot_rect)
-                            .iter()
-                            .any(|handle| handle.contains(position))
-                    });
-                ui.ctx().set_cursor_icon(if over_corner {
-                    egui::CursorIcon::ResizeNwSe
-                } else if self.selection == Some(index) {
-                    egui::CursorIcon::Move
-                } else {
-                    egui::CursorIcon::Grab
-                });
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
 
-            // Right-click menu: framing reset and removal. Replaces the old anchor cycling.
+            // Right-click menu: framing reset and removal.
             response.context_menu(|ui| {
                 ui.label(egui::RichText::new(format!("Cell {}", index + 1)).strong());
                 ui.separator();
@@ -2373,39 +2371,86 @@ impl CollageApp {
             });
         }
 
-        // Clicks only fire when egui did *not* treat the gesture as a drag, so the order here is
-        // only for readability.
-        if let Some(index) = clicked {
+        // The buttons sit on top of the hovered photo, so a press there must not also select/reorder.
+        let strip = hovered
+            .and_then(|slot| slot_rects.get(slot).map(|rect| (slot, *rect)))
+            .map(|(slot, rect)| self.icon_strip(slot, rect, canvas_rect));
+        let pointer = ui.ctx().pointer_latest_pos();
+        let over_icons = pointer.is_some_and(|position| {
+            strip.is_some_and(|strip| strip.buttons.iter().any(|button| button.contains(position)))
+        });
+
+        if let Some(index) = clicked
+            && !over_icons
+        {
             self.handle_click(index);
         }
-        if let Some(index) = drag_started
-            && self.drag.is_none()
-        {
-            // A drag on the selected cell re-frames its photo (corner = zoom, body = pan); a drag
-            // on any other cell swaps two photos.
-            let rect = slot_rects.get(index).copied();
-            // Decide from the *press* position: during a fast drag the pointer has already moved
-            // away from the corner by the time the event is handled.
-            let position = ui
-                .ctx()
-                .input(|input| input.pointer.press_origin())
-                .or_else(|| ui.ctx().pointer_latest_pos());
-            match (self.selection == Some(index), rect, position) {
-                (true, Some(rect), Some(position)) => {
-                    if corner_handles(rect)
-                        .iter()
-                        .any(|handle| handle.contains(position))
-                    {
-                        self.begin_zoom(index, position, rect);
-                    } else {
-                        self.begin_pan(index, ui, slot_rects);
-                    }
+
+        let mut strip = strip?;
+
+        // The buttons are handled from the pointer directly rather than as widgets: that keeps the
+        // press away from the cell underneath (which only senses clicks) and makes "press and hold
+        // the icon" exact regardless of hit-test ordering.
+        if let Some(position) = pointer {
+            strip.hovered = strip
+                .buttons
+                .iter()
+                .position(|button| button.contains(position));
+            if strip.hovered.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            let pressed = ui.ctx().input(|input| input.pointer.primary_pressed());
+            if pressed
+                && self.drag.is_none()
+                && self.crop_drag.is_none()
+                && let Some(index) = strip.hovered
+            {
+                match index {
+                    // Swap: the photo drag-and-drop, started from the button.
+                    0 => self.begin_drag(strip.slot),
+                    // Zoom: vertical travel while the button is held.
+                    1 => self.begin_icon_zoom(strip.slot, position),
+                    // Move: pan the photo inside its frame.
+                    _ => self.begin_pan(strip.slot, ui, slot_rects),
                 }
-                _ => self.begin_drag(index),
             }
         }
 
         self.update_drag(ui, slot_rects);
+        self.update_drag(ui, slot_rects);
+        Some(strip)
+    }
+
+    /// Lay out the three action buttons over a cell.
+    ///
+    /// # What it does
+    /// Builds a small strip (swap / zoom / move) centred on the top edge of the cell and kept inside
+    /// the canvas, so the buttons stay reachable even when the cell itself is small.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// let strip = self.icon_strip(slot, cell_rect, canvas_rect);
+    /// for button in strip.buttons { /* interact + paint */ }
+    /// ```
+    ///
+    /// # Output
+    /// The strip with its three button rectangles in screen space.
+    fn icon_strip(&self, slot: usize, cell: egui::Rect, canvas: egui::Rect) -> IconStrip {
+        let group = icon_group_rect(cell, canvas);
+        let mut buttons = [egui::Rect::NOTHING; 3];
+        for (index, button) in buttons.iter_mut().enumerate() {
+            let left = group.left() + ICON_PAD + index as f32 * (ICON_SIZE + ICON_GAP);
+            *button = egui::Rect::from_min_size(
+                egui::pos2(left, group.top() + ICON_PAD),
+                egui::vec2(ICON_SIZE, ICON_SIZE),
+            );
+        }
+        IconStrip {
+            slot,
+            buttons,
+            hovered: None,
+        }
     }
 
     /// Start panning the photo inside the selected cell.
@@ -2456,33 +2501,34 @@ impl CollageApp {
         );
     }
 
-    /// Start zooming the selected photo by dragging one of its corner handles.
+    /// Start zooming the selected photo from the magnifier button.
     ///
     /// # What it does
-    /// Dragging a corner changes the zoom proportionally to how far the pointer moved towards or
-    /// away from the cell centre: inward reveals less of the photo (more zoom), outward reveals
-    /// more, down to the fit crop.
+    /// Records the zoom and the pointer position at the moment the button is pressed. While the
+    /// button is held, vertical travel changes the zoom (up = closer, down = further away), which is
+    /// far easier to hit than a corner handle on a narrow cell.
     ///
     /// # How to use
-    /// Called from [`Self::handle_crop_handles`] when egui reports `drag_started` on a handle.
+    /// Called from [`Self::handle_slot_interactions`] when the zoom icon is pressed.
     ///
     /// # Output
-    /// `self.crop_drag` becomes `Some(Zoom)`.
-    fn begin_zoom(&mut self, slot: usize, pointer: egui::Pos2, rect: egui::Rect) {
+    /// `self.crop_drag` becomes `Some(IconZoom)`.
+    fn begin_icon_zoom(&mut self, slot: usize, pointer: egui::Pos2) {
         let crop = self.layout.crop.get(slot).copied().unwrap_or_default();
-        let centre = rect.center();
-        let start_distance = (pointer - centre).length().max(1.0);
         self.selection = Some(slot);
         self.crop_drag = Some(CropDrag {
             slot,
-            kind: CropDragKind::Zoom {
+            kind: CropDragKind::IconZoom {
                 start_zoom: crop.zoom,
-                start_distance,
-                centre,
+                start_pointer: pointer,
                 start_crop: crop,
             },
         });
-        debug!("zoom started in cell {} at {:.2}×", slot + 1, crop.zoom);
+        debug!(
+            "zoom started from the icon in cell {} at {:.2}×",
+            slot + 1,
+            crop.zoom
+        );
     }
 
     /// Apply the active pan/zoom gesture, then finish or revert it.
@@ -2505,17 +2551,28 @@ impl CollageApp {
         let slot = drag.slot;
 
         match drag.kind {
-            CropDragKind::Zoom {
+            CropDragKind::IconZoom {
                 start_zoom,
-                start_distance,
-                centre,
+                start_pointer,
                 ..
             } => {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                ui.ctx().set_cursor_icon(
+                    if ui
+                        .ctx()
+                        .pointer_latest_pos()
+                        .is_some_and(|pointer| pointer.y < start_pointer.y)
+                    {
+                        egui::CursorIcon::ZoomIn
+                    } else {
+                        egui::CursorIcon::ZoomOut
+                    },
+                );
                 if let Some(pointer) = ui.ctx().pointer_latest_pos() {
-                    let distance = (pointer - centre).length();
                     let mut crop = self.layout.crop.get(slot).copied().unwrap_or_default();
-                    crop.set_zoom(zoom_from_distance(start_zoom, start_distance, distance));
+                    crop.set_zoom(zoom_from_vertical_drag(
+                        start_zoom,
+                        pointer.y - start_pointer.y,
+                    ));
                     self.layout.set_crop(slot, crop);
                 }
             }
@@ -2559,9 +2616,8 @@ impl CollageApp {
             ));
         } else if aborted {
             let start_crop = match drag.kind {
-                CropDragKind::Zoom { start_crop, .. } | CropDragKind::Pan { start_crop, .. } => {
-                    start_crop
-                }
+                CropDragKind::IconZoom { start_crop, .. }
+                | CropDragKind::Pan { start_crop, .. } => start_crop,
             };
             self.layout.set_crop(slot, start_crop);
             self.crop_drag = None;
@@ -2713,6 +2769,7 @@ impl CollageApp {
         // Interaction is disabled while a job runs: swapping cells that are being exported would
         // be confusing even though the export uses a snapshot.
         let mut hovered_divider = None;
+        let mut icon_strip = None;
         if self.job.is_none() {
             hovered_divider = self.handle_divider_interactions(ui, &dividers, &divider_strips);
             self.update_resize(ui, page.min, scale);
@@ -2721,8 +2778,16 @@ impl CollageApp {
             // handles must not fight it.
             if self.resize.is_none() {
                 self.update_crop_drag(ui);
+                // The photo-swap drag has to be advanced every frame too — it is started from the
+                // swap icon and finished on release, both outside the cell interaction block.
+                self.update_drag(ui, &slot_rects);
                 if self.drag.is_none() && self.crop_drag.is_none() {
-                    self.handle_slot_interactions(ui, &slot_rects);
+                    let photos_before = self.photos.len();
+                    icon_strip = self.handle_slot_interactions(ui, &slot_rects, rect);
+                    // A delete during the frame invalidates the strip's geometry.
+                    if self.photos.len() != photos_before {
+                        icon_strip = None;
+                    }
                 }
             }
         }
@@ -2734,6 +2799,9 @@ impl CollageApp {
 
         self.paint_slots(&painter, &slot_rects);
         self.paint_divider_fill(&painter, &dividers, &divider_strips, hovered_divider);
+        if let Some(strip) = icon_strip {
+            paint_icon_strip(&painter, &strip);
+        }
         self.paint_drag_hint(ui);
         self.paint_busy_overlay(ui, page);
         self.paint_drop_overlay(ui, rect);
@@ -2854,49 +2922,23 @@ fn ratio_for_pointer(
     (along - origin - gutter_px as f32 / 2.0) / available
 }
 
-/// Screen rectangles of the four zoom handles of a cell (top-left, top-right, bottom-right,
-/// bottom-left).
+/// Zoom implied by dragging the magnifier button.
 ///
 /// # What it does
-/// Centres a small square on each corner of the cell. The squares are the grab targets for the
-/// zoom gesture, and they are what makes "resize the photo inside its frame" discoverable.
+/// Vertical travel maps to an exponential zoom: every ~180 px up doubles the zoom, every ~180 px
+/// down halves it. Being relative to the press position (not to the cell centre) is what makes the
+/// button easy to operate on a small or narrow cell.
 ///
 /// # How to use
 /// ```ignore
-/// for handle in corner_handles(cell_rect) { /* paint + interact */ }
-/// ```
-///
-/// # Output
-/// Four `Rect`s in screen coordinates, in clockwise order from the top-left corner.
-fn corner_handles(rect: egui::Rect) -> [egui::Rect; 4] {
-    const HANDLE: f32 = 13.0;
-    [
-        rect.left_top(),
-        rect.right_top(),
-        rect.right_bottom(),
-        rect.left_bottom(),
-    ]
-    .map(|corner| egui::Rect::from_center_size(corner, egui::vec2(HANDLE, HANDLE)))
-}
-
-/// Zoom implied by dragging a corner handle.
-///
-/// # What it does
-/// Uses the ratio between the distance from the cell centre when the drag started and now, so the
-/// zoom follows the pointer rather than accumulating per-frame deltas (which would drift). Pulling
-/// the handle inward (shorter distance) zooms in.
-///
-/// # How to use
-/// ```ignore
-/// let zoom = zoom_from_distance(start_zoom, start_distance, current_distance);
+/// let zoom = zoom_from_vertical_drag(start_zoom, pointer.y - start_pointer.y);
 /// crop.set_zoom(zoom); // clamps to 1.0..=Crop::MAX_ZOOM
 /// ```
 ///
 /// # Output
 /// The unclamped zoom factor; `Crop::set_zoom` applies the limits.
-fn zoom_from_distance(start_zoom: f32, start_distance: f32, current_distance: f32) -> f32 {
-    let current = current_distance.max(1.0);
-    start_zoom * (start_distance.max(1.0) / current)
+fn zoom_from_vertical_drag(start_zoom: f32, dy: f32) -> f32 {
+    start_zoom * 2.0_f32.powf(-dy / 180.0)
 }
 
 /// Pan implied by dragging the photo itself.
@@ -2992,6 +3034,195 @@ fn truncate_left(text: &str, max_chars: usize) -> String {
         .skip(count - max_chars.saturating_sub(1))
         .collect();
     format!("…{tail}")
+}
+
+/// Where the icon strip for a cell goes: centred on its top edge, kept inside the canvas.
+///
+/// # What it does
+/// Computes the rounded group that holds the three buttons. Centring on the cell's top edge means
+/// the buttons are always adjacent to the photo they act on, and clamping to `canvas_rect` keeps
+/// them reachable for cells that sit against the page edge or are smaller than the strip.
+///
+/// # How to use
+/// ```ignore
+/// let group = icon_group_rect(cell_rect, canvas_rect);
+/// ```
+///
+/// # Output
+/// The strip's outer rectangle (buttons are inset by `ICON_PAD`).
+fn icon_group_rect(cell: egui::Rect, canvas: egui::Rect) -> egui::Rect {
+    let width = 3.0 * ICON_SIZE + 2.0 * ICON_GAP + 2.0 * ICON_PAD;
+    let height = ICON_SIZE + 2.0 * ICON_PAD;
+    let desired = egui::Rect::from_min_size(
+        egui::pos2(
+            cell.center().x - width / 2.0,
+            cell.top() + ICON_GAP.min(cell.height() / 2.0),
+        ),
+        egui::vec2(width, height),
+    );
+    // Keep the strip on screen even for tiny cells or cells hugging the page edge.
+    let x = desired.left().clamp(
+        canvas.left() + 4.0,
+        (canvas.right() - width - 4.0).max(canvas.left() + 4.0),
+    );
+    let y = desired.top().clamp(
+        canvas.top() + 4.0,
+        (canvas.bottom() - height - 4.0).max(canvas.top() + 4.0),
+    );
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height))
+}
+
+/// Draw the three action buttons and their glyphs.
+///
+/// # What it does
+/// Paints the strip background, then a glyph per button: two opposing arrows (swap), a magnifier
+/// with a plus (zoom) and a four-way arrow (move). The hovered button is highlighted, and a short
+/// tooltip-style caption is drawn beside it so the meaning is unambiguous.
+///
+/// # How to use
+/// Called from [`CollageApp::canvas_ui`] after the photos are painted.
+///
+/// # Output
+/// Draws the strip; no state is changed.
+fn paint_icon_strip(painter: &egui::Painter, strip: &IconStrip) {
+    let bounds = strip.buttons[0]
+        .union(strip.buttons[1])
+        .union(strip.buttons[2])
+        .expand(ICON_PAD);
+    painter.rect_filled(
+        bounds,
+        6.0,
+        egui::Color32::from_rgba_unmultiplied(20, 20, 24, 225),
+    );
+    painter.rect_stroke(
+        bounds,
+        6.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+        egui::StrokeKind::Inside,
+    );
+
+    for (index, button) in strip.buttons.iter().enumerate() {
+        let active = strip.hovered == Some(index);
+        painter.rect_filled(
+            *button,
+            4.0,
+            if active {
+                ACCENT
+            } else {
+                egui::Color32::from_gray(48)
+            },
+        );
+        let ink = if active {
+            egui::Color32::BLACK
+        } else {
+            egui::Color32::from_gray(235)
+        };
+        match index {
+            0 => paint_swap_glyph(painter, *button, ink),
+            1 => paint_zoom_glyph(painter, *button, ink),
+            _ => paint_move_glyph(painter, *button, ink),
+        }
+    }
+
+    if let Some(index) = strip.hovered {
+        let caption = match index {
+            0 => "hold + drag: swap",
+            1 => "hold + drag up/down: zoom",
+            _ => "hold + drag: move photo",
+        };
+        let button = strip.buttons[index];
+        painter.text(
+            egui::pos2(button.center().x, bounds.bottom() + 4.0),
+            egui::Align2::CENTER_TOP,
+            caption,
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_gray(220),
+        );
+    }
+}
+
+/// Two opposing arrows: "swap this photo with another".
+fn paint_swap_glyph(painter: &egui::Painter, button: egui::Rect, ink: egui::Color32) {
+    let stroke = egui::Stroke::new(1.6, ink);
+    let (left, right) = (button.left() + 5.0, button.right() - 5.0);
+    let (top, bottom) = (button.center().y - 3.5, button.center().y + 3.5);
+    painter.line_segment([egui::pos2(left, top), egui::pos2(right, top)], stroke);
+    painter.line_segment(
+        [egui::pos2(right, bottom), egui::pos2(left, bottom)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(right, top), egui::pos2(right - 3.0, top - 2.5)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(right, top), egui::pos2(right - 3.0, top + 2.5)],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(left, bottom),
+            egui::pos2(left + 3.0, bottom - 2.5),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(left, bottom),
+            egui::pos2(left + 3.0, bottom + 2.5),
+        ],
+        stroke,
+    );
+}
+
+/// A magnifier with a plus sign: "zoom the photo inside its frame".
+fn paint_zoom_glyph(painter: &egui::Painter, button: egui::Rect, ink: egui::Color32) {
+    let stroke = egui::Stroke::new(1.6, ink);
+    let centre = button.center() - egui::vec2(1.0, 1.0);
+    painter.circle_stroke(centre, 4.5, stroke);
+    painter.line_segment(
+        [
+            centre + egui::vec2(3.2, 3.2),
+            button.center() + egui::vec2(6.0, 6.0),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [centre - egui::vec2(2.0, 0.0), centre + egui::vec2(2.0, 0.0)],
+        stroke,
+    );
+    painter.line_segment(
+        [centre - egui::vec2(0.0, 2.0), centre + egui::vec2(0.0, 2.0)],
+        stroke,
+    );
+}
+
+/// A four-way arrow: "move the photo inside its frame".
+fn paint_move_glyph(painter: &egui::Painter, button: egui::Rect, ink: egui::Color32) {
+    let stroke = egui::Stroke::new(1.6, ink);
+    let centre = button.center();
+    let arm = 5.5;
+    painter.line_segment(
+        [centre - egui::vec2(0.0, arm), centre + egui::vec2(0.0, arm)],
+        stroke,
+    );
+    painter.line_segment(
+        [centre - egui::vec2(arm, 0.0), centre + egui::vec2(arm, 0.0)],
+        stroke,
+    );
+    for direction in [
+        egui::vec2(0.0, -1.0),
+        egui::vec2(0.0, 1.0),
+        egui::vec2(-1.0, 0.0),
+        egui::vec2(1.0, 0.0),
+    ] {
+        let tip = centre + direction * arm;
+        // Two barbs, each 3 px back along the shaft and 3 px to the side.
+        let back = direction * -3.0;
+        let side = egui::vec2(-direction.y, direction.x) * 3.0;
+        painter.line_segment([tip, tip + back + side], stroke);
+        painter.line_segment([tip, tip + back - side], stroke);
+    }
 }
 
 /// Normalize a path returned by the native save dialog to a format the writer supports.
@@ -3151,18 +3382,19 @@ mod tests {
         assert_eq!(app.status.severity, Severity::Warning);
     }
 
-    /// Zoom must follow the pointer distance and stay inside the allowed range.
+    /// Zoom must follow vertical travel and stay inside the allowed range.
     #[test]
-    fn zoom_from_distance_is_proportional_and_clamped() {
-        // Pulling the handle to half the distance doubles the zoom.
-        assert!((zoom_from_distance(1.0, 100.0, 50.0) - 2.0).abs() < 1e-6);
-        // Pushing it out halves the zoom (then clamps to the fit crop).
-        assert!((zoom_from_distance(2.0, 100.0, 200.0) - 1.0).abs() < 1e-6);
+    fn zoom_from_vertical_drag_is_proportional_and_clamped() {
+        // Dragging up ~180 px doubles the zoom, down halves it.
+        assert!((zoom_from_vertical_drag(1.0, -180.0) - 2.0).abs() < 1e-5);
+        assert!((zoom_from_vertical_drag(2.0, 180.0) - 1.0).abs() < 1e-5);
+        // No travel means no change, which is what makes it feel like a handle.
+        assert!((zoom_from_vertical_drag(3.0, 0.0) - 3.0).abs() < 1e-6);
 
         let mut crop = Crop::centred();
-        crop.set_zoom(zoom_from_distance(1.0, 100.0, 1.0));
+        crop.set_zoom(zoom_from_vertical_drag(1.0, -10_000.0));
         assert!((crop.zoom - Crop::MAX_ZOOM).abs() < 1e-6);
-        crop.set_zoom(zoom_from_distance(1.0, 1.0, 1000.0));
+        crop.set_zoom(zoom_from_vertical_drag(1.0, 10_000.0));
         assert!((crop.zoom - 1.0).abs() < 1e-6);
     }
 
@@ -3330,17 +3562,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A corner drag must be recognised on the handles and not on the cell body.
+    /// The icon strip must stay on screen and inside the canvas for any cell position or size.
     #[test]
-    fn corner_handles_sit_on_the_corners_only() {
-        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(200.0, 120.0));
-        let handles = corner_handles(rect);
-        assert!(handles[0].contains(rect.left_top()));
-        assert!(handles[1].contains(rect.right_top()));
-        assert!(handles[2].contains(rect.right_bottom()));
-        assert!(handles[3].contains(rect.left_bottom()));
-        // The middle of the cell is not a handle: that is the pan/swap area.
-        assert!(!handles.iter().any(|handle| handle.contains(rect.center())));
+    fn icon_strip_stays_on_the_canvas() {
+        let canvas = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let cases = [
+            // A cell hugging the top-left corner.
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 120.0)),
+            // A cell hugging the bottom-right corner.
+            egui::Rect::from_min_size(egui::pos2(700.0, 560.0), egui::vec2(100.0, 40.0)),
+            // A cell smaller than the strip itself.
+            egui::Rect::from_min_size(egui::pos2(400.0, 300.0), egui::vec2(20.0, 16.0)),
+        ];
+        for cell in cases {
+            let group = icon_group_rect(cell, canvas);
+            assert!(group.left() >= canvas.left(), "{group:?} off the left edge");
+            assert!(group.top() >= canvas.top(), "{group:?} off the top edge");
+            assert!(
+                group.right() <= canvas.right(),
+                "{group:?} off the right edge"
+            );
+            assert!(
+                group.bottom() <= canvas.bottom(),
+                "{group:?} off the bottom edge"
+            );
+        }
+    }
+
+    /// The three buttons must not overlap, and they must be inside their strip.
+    #[test]
+    fn icon_buttons_are_laid_out_inside_the_strip() {
+        let ctx = egui::Context::default();
+        let (_ctx, app) = test_app(2);
+        let cell = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(400.0, 300.0));
+        let canvas = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let strip = app.icon_strip(0, cell, canvas);
+        drop(ctx);
+
+        assert_eq!(strip.slot, 0);
+        assert_eq!(strip.buttons.len(), 3);
+        for pair in strip.buttons.windows(2) {
+            assert!(
+                pair[0].right() <= pair[1].left(),
+                "buttons overlap: {pair:?}"
+            );
+        }
+        for button in strip.buttons {
+            assert!((button.width() - ICON_SIZE).abs() < 1e-3);
+            assert!(canvas.contains_rect(button));
+        }
     }
 
     /// The border must sit under the cursor, not half a gutter away from it.
