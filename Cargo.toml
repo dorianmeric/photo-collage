@@ -1,0 +1,22 @@
+[package]
+name = "photo-collage-script"
+version = "0.1.0"
+edition = "2024"
+description = "Build printable photo collages from randomized asymmetric grids"
+license = "MIT"
+readme = "README.md"
+
+
+[dependencies]
+eframe = "0.37.0"
+image = "0.25.10"
+rand = "0.10.4"
+rayon = "1.12.0"
+rfd = "0.18.0"
+
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
