@@ -140,15 +140,16 @@ enum ConflictChoice {
     Cancel,
 }
 
-/// The three action buttons drawn over the hovered photo.
+/// The four action buttons drawn over the hovered photo.
 ///
-/// Order matters: `buttons[0]` is swap, `buttons[1]` is zoom, `buttons[2]` is move.
+/// Order matters: `buttons[0]` is swap, `buttons[1]` is zoom, `buttons[2]` is move,
+/// `buttons[3]` is rotate.
 #[derive(Clone, Copy, Debug)]
 struct IconStrip {
     /// Cell the buttons belong to.
     slot: usize,
     /// Button rectangles in screen space, in display order.
-    buttons: [egui::Rect; 3],
+    buttons: [egui::Rect; 4],
     /// Which button the pointer is over, if any (for the highlight).
     hovered: Option<usize>,
 }
@@ -265,7 +266,7 @@ fn rounded_perimeter(rect: egui::Rect, radius: f32, corner_steps: usize) -> Vec<
 
 /// Icon button size in points (the square the glyph is drawn in).
 const ICON_SIZE: f32 = 22.0;
-/// Gap between the three buttons.
+/// Gap between the buttons.
 const ICON_GAP: f32 = 6.0;
 /// Padding around the buttons inside their strip.
 const ICON_PAD: f32 = 4.0;
@@ -505,7 +506,7 @@ impl CollageApp {
 
         let mut status = if config.photos.is_empty() {
             Status::info("Select 6–12 photos to begin, then hover a photo for its action buttons.")
-                .with_hint("⇄ swaps two photos, the magnifier zooms, the arrows move the photo in its frame.")
+                .with_hint("⇄ swaps two photos, the magnifier zooms, the arrows move the photo, ↻ turns it 90°.")
         } else {
             Status::info(format!("Loading {} photo(s) …", config.photos.len()))
         };
@@ -1127,7 +1128,7 @@ impl CollageApp {
         if failed == 0 {
             info!("loaded {ok} photo(s)");
             self.status = Status::success(format!("Loaded {ok} photo(s).")).with_hint(
-                "Hover a photo: ⇄ swaps it with another, the magnifier zooms, the arrows move it in frame.",
+                "Hover a photo: ⇄ swaps it with another, the magnifier zooms, the arrows move it, ↻ turns it.",
             );
         } else {
             warn!("loaded {ok} photo(s), skipped {failed}");
@@ -1339,7 +1340,7 @@ impl CollageApp {
             self.orientation.slug()
         );
         self.status = Status::info(format!(
-            "{} photos arranged at {} ppi ({}×{} px). Hover a photo for its ⇄ / zoom / move buttons.",
+            "{} photos arranged at {} ppi ({}×{} px). Hover a photo for its ⇄ / zoom / move / rotate buttons.",
             self.photos.len(),
             self.dpi,
             canvas_w,
@@ -2137,7 +2138,7 @@ impl CollageApp {
 
         for (index, line) in [
             "…or click 'Select Photos' (6–12 images work best)",
-            "Hover a photo for its ⇄ / zoom / move buttons",
+            "Hover a photo for its ⇄ / zoom / move / rotate buttons",
         ]
         .iter()
         .enumerate()
@@ -2179,11 +2180,15 @@ impl CollageApp {
             };
 
             // Crop to fill the cell without distorting the photo — identical maths to the export.
+            // A mesh instead of `painter.image` so the crop can be rotated: the four corner UVs are
+            // assigned in the order the rotation needs, which keeps the quad on the cell.
             let crop = self.layout.crop.get(index).copied().unwrap_or_default();
-            let (u0, v0, u1, v1) = render::compute_crop_uv(photo.aspect, slot.aspect(), crop);
-            let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
-
-            painter.image(photo.texture.id(), *slot_rect, uv, egui::Color32::WHITE);
+            paint_photo_quad(
+                painter,
+                photo.texture.id(),
+                *slot_rect,
+                render::crop_uv_quad(photo.aspect, slot.aspect(), crop),
+            );
         }
 
         // Click-selection outline.
@@ -2763,24 +2768,25 @@ impl CollageApp {
                 match index {
                     // Swap: the photo drag-and-drop, started from the button.
                     0 => self.begin_drag(strip.slot),
-                    // Zoom: vertical travel while the button is held.
+                    // Zoom: up-right travel while the button is held.
                     1 => self.begin_icon_zoom(strip.slot, position),
                     // Move: pan the photo inside its frame.
-                    _ => self.begin_pan(strip.slot, ui, slot_rects),
+                    2 => self.begin_pan(strip.slot, ui, slot_rects),
+                    // Rotate: a single press turns the photo 90° clockwise (no drag).
+                    _ => self.rotate_photo(strip.slot),
                 }
             }
         }
 
         self.update_drag(ui, slot_rects);
-        self.update_drag(ui, slot_rects);
         Some(strip)
     }
 
-    /// Lay out the three action buttons over a cell.
+    /// Lay out the four action buttons over a cell.
     ///
     /// # What it does
-    /// Builds a small strip (swap / zoom / move) centred on the top edge of the cell and kept inside
-    /// the canvas, so the buttons stay reachable even when the cell itself is small.
+    /// Builds a small strip (swap / zoom / move / rotate) centred on the cell and kept inside the
+    /// canvas, so the buttons stay reachable even when the cell itself is small.
     ///
     /// # How to use
     /// ```ignore
@@ -2789,10 +2795,10 @@ impl CollageApp {
     /// ```
     ///
     /// # Output
-    /// The strip with its three button rectangles in screen space.
+    /// The strip with its four button rectangles in screen space.
     fn icon_strip(&self, slot: usize, cell: egui::Rect, canvas: egui::Rect) -> IconStrip {
         let group = icon_group_rect(cell, canvas);
-        let mut buttons = [egui::Rect::NOTHING; 3];
+        let mut buttons = [egui::Rect::NOTHING; 4];
         for (index, button) in buttons.iter_mut().enumerate() {
             let left = group.left() + ICON_PAD + index as f32 * (ICON_SIZE + ICON_GAP);
             *button = egui::Rect::from_min_size(
@@ -2853,6 +2859,38 @@ impl CollageApp {
             "pan started in cell {} (slack {slack_x:.0}×{slack_y:.0} px)",
             slot + 1
         );
+    }
+
+    /// Turn the photo in a cell 90° clockwise.
+    ///
+    /// # What it does
+    /// Advances the cell's [`Crop::quarter_turns`] by one (wrapping at four), so the photo is drawn
+    /// sideways. Only the framing changes: the cell rectangle, the photo's position in the collage
+    /// and the zoom/pan are all untouched, so the grid never reflows.
+    ///
+    /// # How to use
+    /// Called from [`Self::handle_slot_interactions`] when the rotate icon is pressed. Each press
+    /// turns once, so four presses return the photo to upright.
+    ///
+    /// # Output
+    /// Updates `layout.crop[slot]`, selects the cell, and reports the new angle in the status bar.
+    fn rotate_photo(&mut self, slot: usize) {
+        let Some(crop) = self.layout.crop.get(slot).copied() else {
+            return;
+        };
+        let mut rotated = crop;
+        rotated.rotate_cw();
+        self.layout.set_crop(slot, rotated);
+        self.selection = Some(slot);
+
+        let degrees = rotated.quarter_turns as u32 * 90;
+        info!("cell {} rotated to {degrees}° clockwise", slot + 1);
+        self.status = if rotated.quarter_turns == 0 {
+            Status::info(format!("Cell {} is upright again.", slot + 1))
+        } else {
+            Status::info(format!("Cell {} rotated {degrees}° clockwise.", slot + 1))
+                .with_hint("Press the rotate button again to keep turning.")
+        };
     }
 
     /// Start zooming the selected photo from the magnifier button.
@@ -3415,7 +3453,7 @@ fn truncate_left(text: &str, max_chars: usize) -> String {
 /// Where the icon strip for a cell goes: centred on the photo, kept inside the canvas.
 ///
 /// # What it does
-/// Centres the rounded group that holds the three buttons on the cell, on both axes, so the
+/// Centres the rounded group that holds the four buttons on the cell, on both axes, so the
 /// buttons always sit over the picture they act on. Clamping to `canvas_rect` keeps them reachable
 /// when a cell is smaller than the strip or hugs the page edge.
 ///
@@ -3442,12 +3480,51 @@ fn icon_group_rect(cell: egui::Rect, canvas: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height))
 }
 
-/// Draw the three action buttons and their glyphs.
+/// Draw one photo into a cell, honouring its crop and its rotation.
+///
+/// # What it does
+/// Builds a textured quad whose corners sit on the cell rectangle and whose UVs come from
+/// [`render::crop_uv_quad`]. Because the UVs are assigned per corner, the crop can be rotated a
+/// quarter turn at a time without moving the quad — which is what `painter.image` cannot do.
+///
+/// # How to use
+/// ```ignore
+/// paint_photo_quad(painter, texture_id, cell_rect, render::crop_uv_quad(aspect, cell_aspect, crop));
+/// ```
+///
+/// # Output
+/// Adds one mesh to the painter; no state is changed.
+fn paint_photo_quad(
+    painter: &egui::Painter,
+    texture: egui::TextureId,
+    rect: egui::Rect,
+    quad: [(f32, f32); 4],
+) {
+    let mut mesh = egui::Mesh::with_texture(texture);
+    // Corners clockwise from the top-left, matching the order `crop_uv_quad` returns.
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    for (position, (u, v)) in corners.into_iter().zip(quad) {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: position,
+            uv: egui::pos2(u, v),
+            color: egui::Color32::WHITE,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Draw the four action buttons and their glyphs.
 ///
 /// # What it does
 /// Paints the strip background, then a glyph per button: two opposing arrows (swap), a magnifier
-/// with a plus (zoom) and a four-way arrow (move). The hovered button is highlighted, and a short
-/// tooltip-style caption is drawn beside it so the meaning is unambiguous.
+/// with a plus (zoom), a four-way arrow (move) and a circular arrow (rotate). The hovered button is
+/// highlighted, and a short tooltip-style caption is drawn beside it so the meaning is unambiguous.
 ///
 /// # How to use
 /// Called from [`CollageApp::canvas_ui`] after the photos are painted.
@@ -3455,9 +3532,10 @@ fn icon_group_rect(cell: egui::Rect, canvas: egui::Rect) -> egui::Rect {
 /// # Output
 /// Draws the strip; no state is changed.
 fn paint_icon_strip(painter: &egui::Painter, strip: &IconStrip) {
-    let bounds = strip.buttons[0]
-        .union(strip.buttons[1])
-        .union(strip.buttons[2])
+    let bounds = strip
+        .buttons
+        .iter()
+        .fold(egui::Rect::NOTHING, |rect, button| rect.union(*button))
         .expand(ICON_PAD);
     painter.rect_filled(
         bounds,
@@ -3490,7 +3568,8 @@ fn paint_icon_strip(painter: &egui::Painter, strip: &IconStrip) {
         match index {
             0 => paint_swap_glyph(painter, *button, ink),
             1 => paint_zoom_glyph(painter, *button, ink),
-            _ => paint_move_glyph(painter, *button, ink),
+            2 => paint_move_glyph(painter, *button, ink),
+            _ => paint_rotate_glyph(painter, *button, ink),
         }
     }
 
@@ -3498,7 +3577,8 @@ fn paint_icon_strip(painter: &egui::Painter, strip: &IconStrip) {
         let caption = match index {
             0 => "hold + drag: swap",
             1 => "hold + drag ↗ bigger, ↙ smaller",
-            _ => "hold + drag: move photo",
+            2 => "hold + drag: move photo",
+            _ => "click: rotate 90° clockwise",
         };
         let button = strip.buttons[index];
         painter.text(
@@ -3593,6 +3673,43 @@ fn paint_move_glyph(painter: &egui::Painter, button: egui::Rect, ink: egui::Colo
         painter.line_segment([tip, tip + back + side], stroke);
         painter.line_segment([tip, tip + back - side], stroke);
     }
+}
+
+/// A circular arrow: "rotate the photo 90° clockwise".
+///
+/// # What it does
+/// Samples an open arc (roughly three quarters of a circle, leaving a gap at the top-right) and
+/// draws an arrowhead at its clockwise end. Sampling the arc as line segments keeps the glyph
+/// consistent with the other buttons, which are all painter primitives rather than font glyphs.
+///
+/// # How to use
+/// Called from [`paint_icon_strip`] for the fourth button.
+///
+/// # Output
+/// Draws the arc and one arrowhead; no state is changed.
+fn paint_rotate_glyph(painter: &egui::Painter, button: egui::Rect, ink: egui::Color32) {
+    let stroke = egui::Stroke::new(1.6, ink);
+    let centre = button.center();
+    let radius = 5.0;
+
+    // Arc from 140° round to 10° (screen angles, y down), i.e. clockwise, leaving a gap at the top.
+    let start = 140.0_f32.to_radians();
+    let end = 10.0_f32.to_radians();
+    let steps = 16;
+    let mut previous = centre + egui::vec2(radius * start.cos(), radius * start.sin());
+    for step in 1..=steps {
+        let angle = start + (end - start) * step as f32 / steps as f32;
+        let point = centre + egui::vec2(radius * angle.cos(), radius * angle.sin());
+        painter.line_segment([previous, point], stroke);
+        previous = point;
+    }
+
+    // Arrowhead at the clockwise end, pointing along the tangent of travel.
+    let tip = centre + egui::vec2(radius * end.cos(), radius * end.sin());
+    let tangent = egui::vec2(-end.sin(), end.cos());
+    let normal = egui::vec2(tangent.y, -tangent.x);
+    painter.line_segment([tip, tip - tangent * 3.4 + normal * 2.4], stroke);
+    painter.line_segment([tip, tip - tangent * 3.4 - normal * 2.4], stroke);
 }
 
 /// Find a free file name next to `path` by appending `_2`, `_3`, … before the extension.
@@ -4082,7 +4199,7 @@ mod tests {
         }
     }
 
-    /// The three buttons must not overlap, and they must be inside their strip.
+    /// The four buttons must not overlap, and they must be inside their strip.
     #[test]
     fn icon_buttons_are_laid_out_inside_the_strip() {
         let ctx = egui::Context::default();
@@ -4093,7 +4210,7 @@ mod tests {
         drop(ctx);
 
         assert_eq!(strip.slot, 0);
-        assert_eq!(strip.buttons.len(), 3);
+        assert_eq!(strip.buttons.len(), 4);
         for pair in strip.buttons.windows(2) {
             assert!(
                 pair[0].right() <= pair[1].left(),

@@ -255,6 +255,102 @@ pub fn compute_crop_uv(image_aspect: f32, slot_aspect: f32, crop: Crop) -> (f32,
     (u_min, v_min, u_min + u_span, v_min + v_span)
 }
 
+/// The aspect ratio the photo presents once its quarter turns are applied.
+///
+/// # What it does
+/// A 90° or 270° turn swaps width and height, so a 3:2 landscape photo becomes 2:3. Even turns
+/// (0 and 180) leave the shape alone.
+///
+/// # How to use
+/// ```ignore
+/// assert!((oriented_aspect(1.5, 1) - 2.0 / 3.0).abs() < 1e-6);
+/// ```
+///
+/// # Output
+/// Width ÷ height after rotation; the input is returned unchanged for even turns.
+pub fn oriented_aspect(aspect: f32, quarter_turns: u8) -> f32 {
+    if quarter_turns % 2 == 1 {
+        1.0 / aspect.max(1e-6)
+    } else {
+        aspect
+    }
+}
+
+/// Source UVs for the four corners of a cell, after the photo's rotation is applied.
+///
+/// # What it does
+/// Computes the crop window in *rotated* image space with [`compute_crop_uv`], then maps the cell's
+/// corners back to the matching points in the *unrotated* source. That is what lets the preview
+/// draw a rotated photo with an ordinary textured quad: the corner positions stay on the cell, only
+/// the UVs move.
+///
+/// # How to use
+/// ```ignore
+/// let quad = crop_uv_quad(photo.aspect, slot.aspect(), crop);
+/// // quad[0] = top-left, [1] = top-right, [2] = bottom-right, [3] = bottom-left
+/// ```
+///
+/// # Output
+/// Four `(u, v)` pairs in `0.0..=1.0`, clockwise from the cell's top-left corner.
+///
+/// # Notes
+/// For a clockwise turn the mapping is `u' = 1 - v, v' = u`; inverting it gives the source
+/// coordinates used below. The exporter produces the same pixels by rotating the image first and
+/// then cropping with [`compute_crop_uv`].
+pub fn crop_uv_quad(image_aspect: f32, slot_aspect: f32, crop: Crop) -> [(f32, f32); 4] {
+    let (u0, v0, u1, v1) = compute_crop_uv(
+        oriented_aspect(image_aspect, crop.quarter_turns),
+        slot_aspect,
+        crop,
+    );
+    match crop.quarter_turns % 4 {
+        // Upright: the crop window is already in source coordinates.
+        0 => [(u0, v0), (u1, v0), (u1, v1), (u0, v1)],
+        // 90° clockwise: the source's top edge becomes the right edge.
+        1 => [
+            (v0, 1.0 - u0),
+            (v0, 1.0 - u1),
+            (v1, 1.0 - u1),
+            (v1, 1.0 - u0),
+        ],
+        // 180°: both axes reversed.
+        2 => [
+            (1.0 - u0, 1.0 - v0),
+            (1.0 - u1, 1.0 - v0),
+            (1.0 - u1, 1.0 - v1),
+            (1.0 - u0, 1.0 - v1),
+        ],
+        // 270° clockwise (= 90° counter-clockwise): the source's bottom edge becomes the left edge.
+        _ => [
+            (1.0 - v0, u0),
+            (1.0 - v0, u1),
+            (1.0 - v1, u1),
+            (1.0 - v1, u0),
+        ],
+    }
+}
+
+/// Rotate a decoded image by its crop's quarter turns.
+///
+/// # What it does
+/// Wraps the four `image` rotation helpers so the exporter can honour [`Crop::quarter_turns`] with
+/// one call. Rotating the *decoded* image (rather than the crop) keeps the pixel maths simple: the
+/// crop then runs exactly as it does for an upright photo.
+///
+/// # How to use
+/// Internal helper for [`render_tile`].
+///
+/// # Output
+/// The rotated image; the input is returned unchanged for 0 turns.
+fn rotate_image(image: DynamicImage, quarter_turns: u8) -> DynamicImage {
+    match quarter_turns % 4 {
+        1 => image.rotate90(),
+        2 => image.rotate180(),
+        3 => image.rotate270(),
+        _ => image,
+    }
+}
+
 /// Crop and resample one source photo into its page cell.
 ///
 /// # What it does
@@ -269,7 +365,7 @@ pub fn compute_crop_uv(image_aspect: f32, slot_aspect: f32, crop: Crop) -> (f32,
 /// `(x, y, tile)` — the cell's top-left corner in canvas pixels plus the finished tile — or a
 /// reason string when the file could not be read.
 fn render_tile(job: &TileJob) -> Result<(u32, u32, RgbImage), String> {
-    let image = load_oriented_image(&job.photo)?;
+    let image = rotate_image(load_oriented_image(&job.photo)?, job.crop.quarter_turns);
     let (image_w, image_h) = image.dimensions();
     let (u0, v0, u1, v1) = compute_crop_uv(
         image_w as f32 / image_h.max(1) as f32,
@@ -487,11 +583,13 @@ mod tests {
         let top = Crop {
             zoom: 1.0,
             pan: (0.5, 0.0),
+            quarter_turns: 0,
         };
         let middle = Crop::centred();
         let bottom = Crop {
             zoom: 1.0,
             pan: (0.5, 1.0),
+            quarter_turns: 0,
         };
 
         let (_, v0, _, v1) = compute_crop_uv(0.5, 2.0, top);
@@ -512,6 +610,7 @@ mod tests {
             Crop {
                 zoom: 2.0,
                 pan: (0.5, 0.5),
+                quarter_turns: 0,
             },
         );
         // Half the span, still centred on the same image point.
@@ -525,6 +624,7 @@ mod tests {
             Crop {
                 zoom: Crop::MAX_ZOOM,
                 pan: (0.0, 0.0),
+                quarter_turns: 0,
             },
         );
         assert!(u1 > u0 && v1 > v0);
@@ -634,6 +734,136 @@ mod tests {
             );
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    /// Only quarter turns that are odd change the shape a photo presents.
+    #[test]
+    fn oriented_aspect_swaps_on_odd_turns() {
+        for turns in 0..8 {
+            let aspect = oriented_aspect(1.5, turns);
+            if turns % 2 == 0 {
+                assert!((aspect - 1.5).abs() < 1e-6, "{turns} turns");
+            } else {
+                assert!((aspect - 1.0 / 1.5).abs() < 1e-6, "{turns} turns");
+            }
+        }
+    }
+
+    /// Each rotation must move the cell's corners to the matching source corners.
+    #[test]
+    fn crop_uv_quad_follows_the_rotation() {
+        // A square photo in a square cell: the whole image is visible, so the UVs are the corners.
+        let crop = Crop::centred();
+        let upright = crop_uv_quad(1.0, 1.0, crop);
+        assert!((upright[0].0 - 0.0).abs() < 1e-6 && (upright[0].1 - 0.0).abs() < 1e-6);
+        assert!((upright[2].0 - 1.0).abs() < 1e-6 && (upright[2].1 - 1.0).abs() < 1e-6);
+
+        // 90° clockwise: the cell's top-left shows the source's bottom-left.
+        let once = crop_uv_quad(
+            1.0,
+            1.0,
+            Crop {
+                quarter_turns: 1,
+                ..crop
+            },
+        );
+        assert!(
+            (once[0].0 - 0.0).abs() < 1e-6 && (once[0].1 - 1.0).abs() < 1e-6,
+            "{once:?}"
+        );
+        assert!(
+            (once[1].0 - 0.0).abs() < 1e-6 && (once[1].1 - 0.0).abs() < 1e-6,
+            "{once:?}"
+        );
+
+        // 180°: the cell's top-left shows the source's bottom-right.
+        let twice = crop_uv_quad(
+            1.0,
+            1.0,
+            Crop {
+                quarter_turns: 2,
+                ..crop
+            },
+        );
+        assert!(
+            (twice[0].0 - 1.0).abs() < 1e-6 && (twice[0].1 - 1.0).abs() < 1e-6,
+            "{twice:?}"
+        );
+
+        // 270°: the cell's top-left shows the source's top-right.
+        let thrice = crop_uv_quad(
+            1.0,
+            1.0,
+            Crop {
+                quarter_turns: 3,
+                ..crop
+            },
+        );
+        assert!(
+            (thrice[0].0 - 1.0).abs() < 1e-6 && (thrice[0].1 - 0.0).abs() < 1e-6,
+            "{thrice:?}"
+        );
+    }
+
+    /// A rotated photo must land in the exported page rotated, not stretched or letterboxed.
+    #[test]
+    fn render_collage_rotates_the_photo() {
+        let dir = std::env::temp_dir().join("pcs-rotate-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("quadrants.png");
+
+        // Four quadrants with unmistakable colours: red, green, blue, yellow.
+        let mut image = RgbImage::from_pixel(200, 200, Rgb([0, 0, 0]));
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            *pixel = match (x < 100, y < 100) {
+                (true, true) => Rgb([255, 0, 0]),     // top-left
+                (false, true) => Rgb([0, 255, 0]),    // top-right
+                (true, false) => Rgb([0, 0, 255]),    // bottom-left
+                (false, false) => Rgb([255, 255, 0]), // bottom-right
+            };
+        }
+        image.save(&source).unwrap();
+
+        let layout = Layout {
+            slots: vec![Slot {
+                x: 0,
+                y: 0,
+                w: 200,
+                h: 200,
+            }],
+            assignment: vec![0],
+            crop: vec![Crop {
+                quarter_turns: 1,
+                ..Crop::centred()
+            }],
+            tree: None,
+        };
+        let jobs = jobs_for(&layout, std::slice::from_ref(&source));
+        let outcome = render_collage(&jobs, (200, 200), PageBorder::White, |_, _| {});
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+
+        // 90° clockwise: red (top-left) moves to the top-right, blue to the top-left, etc.
+        assert_eq!(
+            outcome.canvas.get_pixel(50, 50),
+            &Rgb([0, 0, 255]),
+            "top-left"
+        );
+        assert_eq!(
+            outcome.canvas.get_pixel(150, 50),
+            &Rgb([255, 0, 0]),
+            "top-right"
+        );
+        assert_eq!(
+            outcome.canvas.get_pixel(50, 150),
+            &Rgb([255, 255, 0]),
+            "bottom-left"
+        );
+        assert_eq!(
+            outcome.canvas.get_pixel(150, 150),
+            &Rgb([0, 255, 0]),
+            "bottom-right"
+        );
+        let _ = std::fs::remove_file(&source);
     }
 
     /// Unknown errors must not invent hints.

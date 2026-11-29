@@ -305,24 +305,28 @@ pub struct Divider {
 /// Zoom 1 means "the whole frame fits" (one axis is cropped to match the cell's shape); zoom 2 shows
 /// half as much in each direction. `pan` is where the visible window sits in the leftover slack on
 /// each axis: `0.0` = flush top/left, `0.5` = centred, `1.0` = flush bottom/right. On an axis with no
-/// slack (zoom 1 on the fitting axis) `pan` has no visible effect.
+/// slack (zoom 1 on the fitting axis) `pan` has no visible effect. `quarter_turns` rotates the photo
+/// clockwise in 90° steps, so a portrait shot can fill a landscape cell without a letterbox.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crop {
     /// 1.0 = fit, larger = zoomed in. Kept inside `1.0..=Crop::MAX_ZOOM`.
     pub zoom: f32,
     /// Window position within the slack, per axis (`x` = horizontal, `y` = vertical).
     pub pan: (f32, f32),
+    /// Clockwise quarter turns applied to the photo (`0..=3`; four wraps back to upright).
+    pub quarter_turns: u8,
 }
 
 impl Crop {
     /// How far in the user may zoom. Beyond ~8× the source pixels are visibly soft on paper.
     pub const MAX_ZOOM: f32 = 8.0;
 
-    /// Centred, un-zoomed framing.
+    /// Centred, un-zoomed, upright framing.
     pub fn centred() -> Self {
         Self {
             zoom: 1.0,
             pan: (0.5, 0.5),
+            quarter_turns: 0,
         }
     }
 
@@ -332,6 +336,22 @@ impl Crop {
     /// `crop.set_zoom(2.0)` shows a quarter of the previously visible area.
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(1.0, Self::MAX_ZOOM);
+    }
+
+    /// Turn the photo 90° clockwise, wrapping after four turns.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// let mut crop = Crop::centred();
+    /// crop.rotate_cw();
+    /// assert_eq!(crop.quarter_turns, 1);
+    /// ```
+    ///
+    /// # Output
+    /// The same zoom and pan with `quarter_turns` advanced by one (mod 4). The renderer swaps the
+    /// source's axes, so a landscape photo then fills a portrait cell.
+    pub fn rotate_cw(&mut self) {
+        self.quarter_turns = (self.quarter_turns + 1) % 4;
     }
 }
 
@@ -1437,6 +1457,20 @@ mod tests {
         assert_eq!(layout.assignment, vec![0, 1, 2]);
         layout.swap(0, 2);
         assert_eq!(layout.assignment, vec![2, 1, 0]);
+    }
+
+    /// Rotating must step through four quarter turns and wrap back to upright.
+    #[test]
+    fn rotate_cw_wraps_after_four_turns() {
+        let mut crop = Crop::centred();
+        assert_eq!(crop.quarter_turns, 0);
+        for expected in [1, 2, 3, 0] {
+            crop.rotate_cw();
+            assert_eq!(crop.quarter_turns, expected);
+            // Zoom and pan survive a rotation.
+            assert!((crop.zoom - 1.0).abs() < 1e-6);
+            assert_eq!(crop.pan, (0.5, 0.5));
+        }
     }
 
     /// Right-click cycling test replaced by the free framing API: reset must centre the cell.

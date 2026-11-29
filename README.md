@@ -11,14 +11,14 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 portrait or landscape.
 
 ```
-+---------------------------+            Hover a photo for its three buttons:
++---------------------------+            Hover a photo for its four buttons:
 |  +-------+  +------+      |              ⇄  swap with another photo
 |  |  hero |  |      |  +--+|              🔍 zoom inside the frame
 |  |       |  +------+  |  ||              ✥  move inside the frame
-|  |       |  +------+  +--+|            Press and hold a button, drag, release.
+|  |       |  +------+  +--+|              ↻  turn 90° clockwise
 |  +-------+  |      |      |
-|  +-------------+  +--+    |
-|  |             |  |  |    |
+|  +-------------+  +--+    |            Press and hold a button, drag, release.
+|  |             |  |  |    |            (The rotate button is a single click.)
 |  +-------------+  +--+    |
 +---------------------------+
 ```
@@ -35,7 +35,8 @@ hold the button, and the new split locks in on release. ([full-quality webm](ass
 ![Dragging the border between two photos](assets/border-resize.gif)
 
 **Zooming and moving a photo inside its frame.** Hover a photo, then press and hold its magnifier
-(drag up-right to zoom in, down-left to zoom out) or its four-way arrow (drag to pan).
+(drag up-right to zoom in, down-left to zoom out) or its four-way arrow (drag to pan). The fourth
+button turns the photo 90° clockwise on each click — handy for a portrait shot in a landscape cell.
 ([full-quality webm](assets/zoom-pan.webm))
 
 ![Zooming and panning a photo inside its cell](assets/zoom-pan.gif)
@@ -55,16 +56,18 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
   window. On an empty window a dashed "Drop images here" zone shows where; dropping while photos are
   already placed *adds* to the collage (each new photo takes half of the largest cell) so nothing
   already placed is lost.
-- **A visible button for every gesture** — hovering a photo shows three buttons in the middle of it:
-  **⇄** to swap it with another photo, a **magnifier** to zoom it inside its frame, and a
-  **four-way arrow** to move it inside its frame. Press and hold the button, drag, release. Nothing
-  is started by dragging on a photo body, so the three actions can't be confused with each other.
-- **Zoom and pan inside the frame** — the magnifier zooms up to 8× and the arrows slide the photo
-  within its frame (limited to the photo's own edges). Zoom follows the diagonal you drag: **up or
-  right** (towards the top-right, like pulling a corner outward) zooms in, **down or left** zooms out;
-  ~180 px along that diagonal doubles the zoom. Only the picture inside the cell changes; the grid
-  never does. Escape cancels a gesture mid-drag, and right-click → *Reset framing* puts the photo back
-  to centred.
+- **A visible button for every gesture** — hovering a photo shows four buttons in the middle of it:
+  **⇄** to swap it with another photo, a **magnifier** to zoom it inside its frame, a **four-way
+  arrow** to move it inside its frame, and a **circular arrow** to turn it 90° clockwise. Press and
+  hold the first three, drag, release; the rotate button acts on a single click. Nothing is started
+  by dragging on a photo body, so the actions can't be confused with each other.
+- **Zoom, pan and rotate inside the frame** — the magnifier zooms up to 8× and the arrows slide the
+  photo within its frame (limited to the photo's own edges). Zoom follows the diagonal you drag: **up
+  or right** (towards the top-right, like pulling a corner outward) zooms in, **down or left** zooms
+  out; ~180 px along that diagonal doubles the zoom. The **↻** button turns the photo 90° clockwise
+  on each press (four presses bring it back upright), so a portrait shot can fill a landscape cell
+  without a letterbox. Only the picture inside the cell changes; the grid never does. Escape cancels
+  a gesture mid-drag, and right-click → *Reset framing* puts the photo back to centred and upright.
 - **Remove a photo** — select it and press **Delete** (or right-click → *Delete photo*). That cell is
   pruned out of the layout and its neighbour takes the space, so the collage becomes one photo
   smaller without being re-randomised.
@@ -123,12 +126,12 @@ photo-collage photos/*.jpg
 1. **Select Photos** — pick 6–12 images (jpg, jpeg, png, webp, tif, tiff); a grid appears
    immediately. You can also **drop files or folders onto the window** at any time to add more
    photos without losing the current grid.
-2. **Hover a photo** and three buttons appear over it. Press and hold the one you want, then drag:
+2. **Hover a photo** and four buttons appear over it. Press and hold the one you want, then drag:
    **⇄** swaps it with the photo you drop it on (the target lights up green and both cells preview
    the result), the **magnifier** zooms (drag up or right = closer, down or left = further), the
-   **four-way arrow**
-   moves the photo inside its frame. The status bar names the result; releasing locks it in and
-   Escape cancels.
+   **four-way arrow** moves the photo inside its frame, and the **circular arrow** turns it 90°
+   clockwise on each click. The status bar names the result; releasing locks it in and Escape
+   cancels.
 3. Prefer clicking to swap? Click one photo, then another; click the same one again to clear.
 4. **Right-click** a photo for *Reset framing* and *Delete photo*; **Delete** on the keyboard removes
    the selected photo.
@@ -305,9 +308,13 @@ single `Layout::swap` call.
 - Framing belongs to the *cell*, not the photo: swapping two photos keeps each cell's framing.
 - Dropped folders are scanned one level deep for images; dropping while a load/export is running is
   refused with a message, so drop again once it finishes.
-- Gestures, in one place: hover a photo and press its **⇄** button to swap, its **magnifier** to zoom
-  or its **four-way arrow** to move the photo inside its frame; drag a border to resize; click to
-  select; Delete to remove. Dragging on a photo body does nothing, by design.
+- Gestures, in one place: hover a photo and press its **⇄** button to swap, its **magnifier** to zoom,
+  its **four-way arrow** to move the photo inside its frame or its **circular arrow** to turn it 90°;
+  drag a border to resize; click to select; Delete to remove. Dragging on a photo body does nothing,
+  by design.
+- Rotation is per cell and stays with the cell, like zoom and pan: swapping photos keeps each cell's
+  framing. It is a GUI-only gesture — `--export` has no rotation flag, so scripted exports use
+  upright photos.
 - Exporting always goes through the save dialog in the GUI (folder and name), so nothing is replaced
   unless you type an existing name and confirm the native "replace?" prompt. `--export` on the command
   line replaces without asking, as CLIs normally do.
