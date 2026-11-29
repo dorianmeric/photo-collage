@@ -2898,23 +2898,16 @@ impl CollageApp {
                 start_pointer,
                 ..
             } => {
-                ui.ctx().set_cursor_icon(
-                    if ui
-                        .ctx()
-                        .pointer_latest_pos()
-                        .is_some_and(|pointer| pointer.y < start_pointer.y)
-                    {
+                if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+                    let delta = pointer - start_pointer;
+                    // Right and up both mean "bigger", so the cursor follows the same projection.
+                    ui.ctx().set_cursor_icon(if diagonal_travel(delta) >= 0.0 {
                         egui::CursorIcon::ZoomIn
                     } else {
                         egui::CursorIcon::ZoomOut
-                    },
-                );
-                if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+                    });
                     let mut crop = self.layout.crop.get(slot).copied().unwrap_or_default();
-                    crop.set_zoom(zoom_from_vertical_drag(
-                        start_zoom,
-                        pointer.y - start_pointer.y,
-                    ));
+                    crop.set_zoom(zoom_from_icon_drag(start_zoom, delta));
                     self.layout.set_crop(slot, crop);
                 }
             }
@@ -3277,20 +3270,39 @@ fn ratio_for_pointer(
 /// Zoom implied by dragging the magnifier button.
 ///
 /// # What it does
-/// Vertical travel maps to an exponential zoom: every ~180 px up doubles the zoom, every ~180 px
-/// down halves it. Being relative to the press position (not to the cell centre) is what makes the
-/// button easy to operate on a small or narrow cell.
+/// Projects the pointer movement onto the **up-right diagonal** and maps that to an exponential
+/// zoom: 180 px of travel along the diagonal doubles the zoom. Moving up or moving right both push
+/// along that diagonal (so either works), moving down or left pull back along it, and the two
+/// perpendicular directions (↖ and ↘) leave the zoom alone.
+///
+/// This follows the convention used for resizing objects everywhere (Figma, PowerPoint, Photoshop):
+/// dragging a corner *outward* makes the thing bigger, so the top-right outward direction is the
+/// "bigger" direction. Zooming itself has no such convention — apps use wheel, pinch or keys — so
+/// the corner rule is the most familiar thing to borrow.
 ///
 /// # How to use
 /// ```ignore
-/// let zoom = zoom_from_vertical_drag(start_zoom, pointer.y - start_pointer.y);
+/// let zoom = zoom_from_icon_drag(start_zoom, pointer - start_pointer);
 /// crop.set_zoom(zoom); // clamps to 1.0..=Crop::MAX_ZOOM
 /// ```
 ///
 /// # Output
 /// The unclamped zoom factor; `Crop::set_zoom` applies the limits.
-fn zoom_from_vertical_drag(start_zoom: f32, dy: f32) -> f32 {
-    start_zoom * 2.0_f32.powf(-dy / 180.0)
+fn zoom_from_icon_drag(start_zoom: f32, delta: egui::Vec2) -> f32 {
+    start_zoom * 2.0_f32.powf(diagonal_travel(delta) / 180.0)
+}
+
+/// Signed travel along the "bigger" diagonal (right and up are positive).
+///
+/// # What it does
+/// `(dx - dy) / √2` — the length of `delta` projected onto the unit vector pointing up and to the
+/// right. It is exposed separately so the caller can pick the `ZoomIn`/`ZoomOut` cursor from the
+/// same number the zoom uses.
+///
+/// # Output
+/// Positive for up/right movement, negative for down/left, ~0 for the perpendicular diagonals.
+fn diagonal_travel(delta: egui::Vec2) -> f32 {
+    (delta.x - delta.y) / std::f32::consts::SQRT_2
 }
 
 /// Pan implied by dragging the photo itself.
@@ -3473,7 +3485,7 @@ fn paint_icon_strip(painter: &egui::Painter, strip: &IconStrip) {
     if let Some(index) = strip.hovered {
         let caption = match index {
             0 => "hold + drag: swap",
-            1 => "hold + drag up/down: zoom",
+            1 => "hold + drag ↗ bigger, ↙ smaller",
             _ => "hold + drag: move photo",
         };
         let button = strip.buttons[index];
@@ -3793,19 +3805,37 @@ mod tests {
         assert_eq!(app.status.severity, Severity::Warning);
     }
 
-    /// Zoom must follow vertical travel and stay inside the allowed range.
+    /// Zoom must respond to up *and* right, and shrink for down or left.
     #[test]
-    fn zoom_from_vertical_drag_is_proportional_and_clamped() {
-        // Dragging up ~180 px doubles the zoom, down halves it.
-        assert!((zoom_from_vertical_drag(1.0, -180.0) - 2.0).abs() < 1e-5);
-        assert!((zoom_from_vertical_drag(2.0, 180.0) - 1.0).abs() < 1e-5);
-        // No travel means no change, which is what makes it feel like a handle.
-        assert!((zoom_from_vertical_drag(3.0, 0.0) - 3.0).abs() < 1e-6);
+    fn zoom_from_icon_drag_follows_the_up_right_diagonal() {
+        let up = zoom_from_icon_drag(1.0, egui::vec2(0.0, -90.0));
+        let right = zoom_from_icon_drag(1.0, egui::vec2(90.0, 0.0));
+        let down = zoom_from_icon_drag(1.0, egui::vec2(0.0, 90.0));
+        let left = zoom_from_icon_drag(1.0, egui::vec2(-90.0, 0.0));
 
+        // Either axis on its own zooms in to exactly the same amount...
+        assert!(up > 1.0 && right > 1.0);
+        assert!((up - right).abs() < 1e-6, "up = {up}, right = {right}");
+        // ...and down or left mirror it.
+        assert!(down < 1.0 && left < 1.0);
+        assert!((down - left).abs() < 1e-6, "down = {down}, left = {left}");
+        assert!((up * down - 1.0).abs() < 1e-6, "symmetric around 1×");
+
+        // The up-right diagonal is the fastest way in: 180 px of travel doubles the zoom.
+        let diagonal = zoom_from_icon_drag(1.0, egui::vec2(127.28, -127.28));
+        assert!((diagonal - 2.0).abs() < 1e-3, "diagonal = {diagonal}");
+
+        // The perpendicular diagonals (↖ and ↘) are neutral.
+        assert!((zoom_from_icon_drag(1.5, egui::vec2(-90.0, -90.0)) - 1.5).abs() < 1e-6);
+        assert!((zoom_from_icon_drag(1.5, egui::vec2(90.0, 90.0)) - 1.5).abs() < 1e-6);
+        // No movement at all is neutral too.
+        assert!((zoom_from_icon_drag(3.0, egui::Vec2::ZERO) - 3.0).abs() < 1e-6);
+
+        // Clamping still applies through Crop.
         let mut crop = Crop::centred();
-        crop.set_zoom(zoom_from_vertical_drag(1.0, -10_000.0));
+        crop.set_zoom(zoom_from_icon_drag(1.0, egui::vec2(10_000.0, -10_000.0)));
         assert!((crop.zoom - Crop::MAX_ZOOM).abs() < 1e-6);
-        crop.set_zoom(zoom_from_vertical_drag(1.0, 10_000.0));
+        crop.set_zoom(zoom_from_icon_drag(1.0, egui::vec2(-10_000.0, 10_000.0)));
         assert!((crop.zoom - 1.0).abs() < 1e-6);
     }
 

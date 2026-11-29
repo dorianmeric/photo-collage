@@ -36,10 +36,12 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
   **⇄** to swap it with another photo, a **magnifier** to zoom it inside its frame, and a
   **four-way arrow** to move it inside its frame. Press and hold the button, drag, release. Nothing
   is started by dragging on a photo body, so the three actions can't be confused with each other.
-- **Zoom and pan inside the frame** — the magnifier zooms up to 8× (drag up to zoom in, down to zoom
-  out) and the arrows slide the photo within its frame (limited to the photo's own edges). Only the
-  picture inside the cell changes; the grid never does. Escape cancels a gesture mid-drag, and
-  right-click → *Reset framing* puts the photo back to centred.
+- **Zoom and pan inside the frame** — the magnifier zooms up to 8× and the arrows slide the photo
+  within its frame (limited to the photo's own edges). Zoom follows the diagonal you drag: **up or
+  right** (towards the top-right, like pulling a corner outward) zooms in, **down or left** zooms out;
+  ~180 px along that diagonal doubles the zoom. Only the picture inside the cell changes; the grid
+  never does. Escape cancels a gesture mid-drag, and right-click → *Reset framing* puts the photo back
+  to centred.
 - **Remove a photo** — select it and press **Delete** (or right-click → *Delete photo*). That cell is
   pruned out of the layout and its neighbour takes the space, so the collage becomes one photo
   smaller without being re-randomised.
@@ -98,7 +100,8 @@ photo-collage-script photos/*.jpg
    photos without losing the current grid.
 2. **Hover a photo** and three buttons appear over it. Press and hold the one you want, then drag:
    **⇄** swaps it with the photo you drop it on (the target lights up green and both cells preview
-   the result), the **magnifier** zooms (drag up = closer, down = further), the **four-way arrow**
+   the result), the **magnifier** zooms (drag up or right = closer, down or left = further), the
+   **four-way arrow**
    moves the photo inside its frame. The status bar names the result; releasing locks it in and
    Escape cancels.
 3. Prefer clicking to swap? Click one photo, then another; click the same one again to clear.
