@@ -10,6 +10,7 @@ readme = "README.md"
 [dependencies]
 clap = { version = "4.6", features = ["derive", "cargo"] }
 eframe = "0.37.0"
+egui_extras = { version = "0.37", features = ["svg"] }
 image = "0.25.10"
 log = "0.4"
 rand = "0.10.4"

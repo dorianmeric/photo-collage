@@ -292,7 +292,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ## Development
 
 ```bash
-cargo test        # 61 unit tests: geometry, framing, deletion, borders, export naming, icon strip, drop zone, page formats, saving
+cargo test        # 65 unit tests: geometry, framing, rotation, deletion, borders, export naming, icon strip, drop zone, page formats, saving
 cargo clippy      # clean
 cargo fmt
 ```
@@ -303,7 +303,7 @@ single `Layout::swap` call.
 
 ## Notes and limitations
 
-- Cropping is free-form but limited to zoom + pan: no rotation and no aspect override. Zoom is
+- Cropping is free-form but limited to zoom, pan and quarter turns: no aspect override. Zoom is
   capped at 8× (beyond that source pixels look soft on paper).
 - Framing belongs to the *cell*, not the photo: swapping two photos keeps each cell's framing.
 - Dropped folders are scanned one level deep for images; dropping while a load/export is running is
@@ -332,3 +332,6 @@ single `Layout::swap` call.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+The four action icons in `assets/icons/` are [Bootstrap Icons](https://icons.getbootstrap.com/),
+MIT licensed — see [assets/icons/LICENSE](assets/icons/LICENSE).

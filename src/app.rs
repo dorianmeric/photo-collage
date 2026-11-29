@@ -503,6 +503,9 @@ impl CollageApp {
     /// A ready-to-paint `CollageApp`; no I/O happens synchronously (loading is on a worker thread).
     pub fn new(cc: &eframe::CreationContext, config: Config, logs: Arc<LogStore>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        // Teaches egui to turn the `bytes://*.svg` icon assets into textures; without it the
+        // action buttons would paint nothing at all.
+        egui_extras::install_image_loaders(&cc.egui_ctx);
 
         let mut status = if config.photos.is_empty() {
             Status::info("Select 6–12 photos to begin, then hover a photo for its action buttons.")
@@ -3194,7 +3197,7 @@ impl CollageApp {
         self.paint_slots(&painter, &slot_rects);
         self.paint_divider_fill(&painter, &dividers, &divider_strips, hovered_divider);
         if let Some(strip) = icon_strip {
-            paint_icon_strip(&painter, &strip);
+            paint_icon_strip(ui, &strip);
         }
         self.paint_drag_hint(ui);
         self.paint_busy_overlay(ui, page);
@@ -3519,19 +3522,38 @@ fn paint_photo_quad(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Draw the four action buttons and their glyphs.
+/// The four action icons, drawn from the SVGs in `assets/icons`.
+///
+/// Bootstrap Icons (MIT — see `assets/icons/LICENSE`), with each file's fill pinned to white so the
+/// icon can be tinted per button state.
+const ICON_SWAP: &[u8] = include_bytes!("../assets/icons/swap.svg");
+const ICON_ZOOM: &[u8] = include_bytes!("../assets/icons/zoom.svg");
+const ICON_MOVE: &[u8] = include_bytes!("../assets/icons/move.svg");
+const ICON_ROTATE: &[u8] = include_bytes!("../assets/icons/rotate-cw.svg");
+
+/// The caption shown under each button while it is hovered.
+const ICON_CAPTIONS: [&str; 4] = [
+    "hold + drag: swap",
+    "hold + drag ↗ bigger, ↙ smaller",
+    "hold + drag: move photo",
+    "click: rotate 90° clockwise",
+];
+
+/// Draw the four action buttons and their icons.
 ///
 /// # What it does
-/// Paints the strip background, then a glyph per button: two opposing arrows (swap), a magnifier
-/// with a plus (zoom), a four-way arrow (move) and a circular arrow (rotate). The hovered button is
-/// highlighted, and a short tooltip-style caption is drawn beside it so the meaning is unambiguous.
+/// Paints the strip background, one rounded button per action (highlighted under the cursor) and the
+/// matching SVG icon on top. While a button is hovered its caption is drawn below the strip on a
+/// black pill, so it stays readable whatever photo happens to be behind it.
 ///
 /// # How to use
-/// Called from [`CollageApp::canvas_ui`] after the photos are painted.
+/// Called from [`CollageApp::canvas_ui`] after the photos are painted. The SVG loader must be
+/// installed (see [`CollageApp::new`]).
 ///
 /// # Output
-/// Draws the strip; no state is changed.
-fn paint_icon_strip(painter: &egui::Painter, strip: &IconStrip) {
+/// Draws the strip and, on hover, one caption; no state is changed.
+fn paint_icon_strip(ui: &egui::Ui, strip: &IconStrip) {
+    let painter = ui.painter();
     let bounds = strip
         .buttons
         .iter()
@@ -3560,156 +3582,39 @@ fn paint_icon_strip(painter: &egui::Painter, strip: &IconStrip) {
                 egui::Color32::from_gray(48)
             },
         );
+        // Black ink on the accent highlight, near-white otherwise.
         let ink = if active {
             egui::Color32::BLACK
         } else {
             egui::Color32::from_gray(235)
         };
-        match index {
-            0 => paint_swap_glyph(painter, *button, ink),
-            1 => paint_zoom_glyph(painter, *button, ink),
-            2 => paint_move_glyph(painter, *button, ink),
-            _ => paint_rotate_glyph(painter, *button, ink),
-        }
+        let (uri, bytes) = match index {
+            0 => ("bytes://icon-swap.svg", ICON_SWAP),
+            1 => ("bytes://icon-zoom.svg", ICON_ZOOM),
+            2 => ("bytes://icon-move.svg", ICON_MOVE),
+            _ => ("bytes://icon-rotate.svg", ICON_ROTATE),
+        };
+        egui::Image::from_bytes(uri, bytes)
+            .tint(ink)
+            .paint_at(ui, button.shrink(4.0));
     }
 
     if let Some(index) = strip.hovered {
-        let caption = match index {
-            0 => "hold + drag: swap",
-            1 => "hold + drag ↗ bigger, ↙ smaller",
-            2 => "hold + drag: move photo",
-            _ => "click: rotate 90° clockwise",
-        };
+        let caption = ICON_CAPTIONS[index.min(ICON_CAPTIONS.len() - 1)];
         let button = strip.buttons[index];
-        painter.text(
-            egui::pos2(button.center().x, bounds.bottom() + 4.0),
-            egui::Align2::CENTER_TOP,
-            caption,
-            egui::FontId::proportional(11.0),
-            egui::Color32::from_gray(220),
+        let colour = egui::Color32::from_gray(235);
+        let galley =
+            painter.layout_no_wrap(caption.to_owned(), egui::FontId::proportional(11.0), colour);
+        let size = galley.size();
+        let top_left = egui::pos2(button.center().x - size.x / 2.0, bounds.bottom() + 4.0);
+        // Opaque pill behind the text: the photos underneath are otherwise too busy to read against.
+        painter.rect_filled(
+            egui::Rect::from_min_size(top_left, size).expand2(egui::vec2(5.0, 3.0)),
+            4.0,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 225),
         );
+        painter.galley(top_left, galley, colour);
     }
-}
-
-/// Two opposing arrows: "swap this photo with another".
-fn paint_swap_glyph(painter: &egui::Painter, button: egui::Rect, ink: egui::Color32) {
-    let stroke = egui::Stroke::new(1.6, ink);
-    let (left, right) = (button.left() + 5.0, button.right() - 5.0);
-    let (top, bottom) = (button.center().y - 3.5, button.center().y + 3.5);
-    painter.line_segment([egui::pos2(left, top), egui::pos2(right, top)], stroke);
-    painter.line_segment(
-        [egui::pos2(right, bottom), egui::pos2(left, bottom)],
-        stroke,
-    );
-    painter.line_segment(
-        [egui::pos2(right, top), egui::pos2(right - 3.0, top - 2.5)],
-        stroke,
-    );
-    painter.line_segment(
-        [egui::pos2(right, top), egui::pos2(right - 3.0, top + 2.5)],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(left, bottom),
-            egui::pos2(left + 3.0, bottom - 2.5),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(left, bottom),
-            egui::pos2(left + 3.0, bottom + 2.5),
-        ],
-        stroke,
-    );
-}
-
-/// A magnifier with a plus sign: "zoom the photo inside its frame".
-fn paint_zoom_glyph(painter: &egui::Painter, button: egui::Rect, ink: egui::Color32) {
-    let stroke = egui::Stroke::new(1.6, ink);
-    let centre = button.center() - egui::vec2(1.0, 1.0);
-    painter.circle_stroke(centre, 4.5, stroke);
-    painter.line_segment(
-        [
-            centre + egui::vec2(3.2, 3.2),
-            button.center() + egui::vec2(6.0, 6.0),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [centre - egui::vec2(2.0, 0.0), centre + egui::vec2(2.0, 0.0)],
-        stroke,
-    );
-    painter.line_segment(
-        [centre - egui::vec2(0.0, 2.0), centre + egui::vec2(0.0, 2.0)],
-        stroke,
-    );
-}
-
-/// A four-way arrow: "move the photo inside its frame".
-fn paint_move_glyph(painter: &egui::Painter, button: egui::Rect, ink: egui::Color32) {
-    let stroke = egui::Stroke::new(1.6, ink);
-    let centre = button.center();
-    let arm = 5.5;
-    painter.line_segment(
-        [centre - egui::vec2(0.0, arm), centre + egui::vec2(0.0, arm)],
-        stroke,
-    );
-    painter.line_segment(
-        [centre - egui::vec2(arm, 0.0), centre + egui::vec2(arm, 0.0)],
-        stroke,
-    );
-    for direction in [
-        egui::vec2(0.0, -1.0),
-        egui::vec2(0.0, 1.0),
-        egui::vec2(-1.0, 0.0),
-        egui::vec2(1.0, 0.0),
-    ] {
-        let tip = centre + direction * arm;
-        // Two barbs, each 3 px back along the shaft and 3 px to the side.
-        let back = direction * -3.0;
-        let side = egui::vec2(-direction.y, direction.x) * 3.0;
-        painter.line_segment([tip, tip + back + side], stroke);
-        painter.line_segment([tip, tip + back - side], stroke);
-    }
-}
-
-/// A circular arrow: "rotate the photo 90° clockwise".
-///
-/// # What it does
-/// Samples an open arc (roughly three quarters of a circle, leaving a gap at the top-right) and
-/// draws an arrowhead at its clockwise end. Sampling the arc as line segments keeps the glyph
-/// consistent with the other buttons, which are all painter primitives rather than font glyphs.
-///
-/// # How to use
-/// Called from [`paint_icon_strip`] for the fourth button.
-///
-/// # Output
-/// Draws the arc and one arrowhead; no state is changed.
-fn paint_rotate_glyph(painter: &egui::Painter, button: egui::Rect, ink: egui::Color32) {
-    let stroke = egui::Stroke::new(1.6, ink);
-    let centre = button.center();
-    let radius = 5.0;
-
-    // Arc from 140° round to 10° (screen angles, y down), i.e. clockwise, leaving a gap at the top.
-    let start = 140.0_f32.to_radians();
-    let end = 10.0_f32.to_radians();
-    let steps = 16;
-    let mut previous = centre + egui::vec2(radius * start.cos(), radius * start.sin());
-    for step in 1..=steps {
-        let angle = start + (end - start) * step as f32 / steps as f32;
-        let point = centre + egui::vec2(radius * angle.cos(), radius * angle.sin());
-        painter.line_segment([previous, point], stroke);
-        previous = point;
-    }
-
-    // Arrowhead at the clockwise end, pointing along the tangent of travel.
-    let tip = centre + egui::vec2(radius * end.cos(), radius * end.sin());
-    let tangent = egui::vec2(-end.sin(), end.cos());
-    let normal = egui::vec2(tangent.y, -tangent.x);
-    painter.line_segment([tip, tip - tangent * 3.4 + normal * 2.4], stroke);
-    painter.line_segment([tip, tip - tangent * 3.4 - normal * 2.4], stroke);
 }
 
 /// Find a free file name next to `path` by appending `_2`, `_3`, … before the extension.
