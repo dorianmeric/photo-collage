@@ -149,6 +149,116 @@ struct IconStrip {
     hovered: Option<usize>,
 }
 
+/// Corner radius of the empty-state drop zone.
+const DROP_ZONE_RADIUS: f32 = 18.0;
+
+/// Where the empty-state drop zone sits: centred on the canvas, sized relative to it.
+///
+/// # What it does
+/// Keeps the dashed rectangle proportional to the window (so it looks right small and large) and
+/// clamps it so it never outgrows the available space.
+///
+/// # How to use
+/// ```ignore
+/// let zone = drop_zone_rect(canvas_rect);
+/// ```
+///
+/// # Output
+/// A centred rectangle of roughly 45% × 26% of the canvas, at least 220 × 120 px.
+fn drop_zone_rect(canvas: egui::Rect) -> egui::Rect {
+    let width = (canvas.width() * 0.45).clamp(220.0, 460.0);
+    let height = (width * 0.46).clamp(120.0, 240.0);
+    egui::Rect::from_center_size(canvas.center(), egui::vec2(width, height))
+}
+
+/// Draw a dotted rounded rectangle.
+///
+/// # What it does
+/// Walks the rounded perimeter (four corner arcs plus the straight edges) and emits short dashes,
+/// so the border reads as "drop something here" instead of a hard frame. `dash` and `gap` are in
+/// points along the path.
+///
+/// # How to use
+/// ```ignore
+/// paint_dashed_round_rect(painter, zone, 18.0, Stroke::new(2.0, Color32::GRAY), 7.0, 6.0);
+/// ```
+///
+/// # Output
+/// Paints the dashes; nothing is filled.
+fn paint_dashed_round_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    stroke: egui::Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let period = (dash + gap).max(1.0);
+    let path = rounded_perimeter(rect, radius, 8);
+    let mut travelled = 0.0;
+
+    for pair in path.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let segment = to - from;
+        let length = segment.length();
+        if length <= f32::EPSILON {
+            continue;
+        }
+        let direction = segment / length;
+        let mut along = 0.0;
+        while along < length {
+            let phase = (travelled + along) % period;
+            if phase < dash {
+                let piece = (dash - phase).min(length - along);
+                painter.line_segment(
+                    [from + direction * along, from + direction * (along + piece)],
+                    stroke,
+                );
+                along += piece.max(0.1);
+            } else {
+                along += (period - phase).max(0.1);
+            }
+        }
+        travelled += length;
+    }
+}
+
+/// Sample the outline of a rounded rectangle into a closed polyline.
+///
+/// # What it does
+/// Emits the four corner arcs (with `corner_steps` segments each) in clockwise order, starting at
+/// the top-right corner, so [`paint_dashed_round_rect`] can walk it as one continuous path.
+///
+/// # Output
+/// Points in screen space; the last point equals the first to close the loop.
+fn rounded_perimeter(rect: egui::Rect, radius: f32, corner_steps: usize) -> Vec<egui::Pos2> {
+    let r = radius
+        .min(rect.width() / 2.0)
+        .min(rect.height() / 2.0)
+        .max(0.0);
+    let corners = [
+        (egui::pos2(rect.right() - r, rect.top() + r), -90.0_f32),
+        (egui::pos2(rect.right() - r, rect.bottom() - r), 0.0),
+        (egui::pos2(rect.left() + r, rect.bottom() - r), 90.0),
+        (egui::pos2(rect.left() + r, rect.top() + r), 180.0),
+    ];
+
+    let mut points = Vec::with_capacity(4 * (corner_steps + 1) + 1);
+    for (centre, start_degrees) in corners {
+        for step in 0..=corner_steps {
+            let angle = (start_degrees + 90.0 * step as f32 / corner_steps as f32).to_radians();
+            points.push(egui::pos2(
+                centre.x + r * angle.cos(),
+                centre.y + r * angle.sin(),
+            ));
+        }
+    }
+    if let Some(first) = points.first().copied() {
+        points.push(first);
+    }
+    points
+}
+
 /// Icon button size in points (the square the glyph is drawn in).
 const ICON_SIZE: f32 = 22.0;
 /// Gap between the three buttons.
@@ -1934,41 +2044,84 @@ impl CollageApp {
         }
     }
 
-    /// Paint the centred "no photos yet" instructions.
+    /// Paint the centred "no photos yet" state: a dashed drop target and a few hints.
     ///
     /// # What it does
-    /// Fills the empty canvas with a short explanation of the three gestures (select, drag, right
-    /// click) so a first-time user does not have to read the README.
+    /// Draws the invitation to drop images — a rounded rectangle with a dotted border, a big plus
+    /// and "Drop images here" — plus two short lines underneath for the other ways in (the Select
+    /// Photos button and the per-photo action buttons). This is what a first-time user sees, so it
+    /// carries the whole "you can drag files onto this window" message.
     ///
     /// # How to use
     /// Called from [`Self::canvas_ui`] when there is nothing to draw.
     ///
     /// # Output
-    /// Draws text only.
+    /// Painting only: dashed border, plus glyph and text.
     fn paint_empty_state(&self, painter: &egui::Painter, rect: egui::Rect) {
-        let center = rect.center();
+        let drop_zone = drop_zone_rect(rect);
+
         painter.text(
-            center + egui::vec2(0.0, -70.0),
+            egui::pos2(drop_zone.center().x, drop_zone.top() - 34.0),
             egui::Align2::CENTER_CENTER,
             "No photos yet",
-            egui::FontId::proportional(30.0),
+            egui::FontId::proportional(28.0),
             egui::Color32::from_rgb(205, 205, 210),
         );
+
+        // Drop target: faint fill, dotted rounded border, big plus, caption.
+        painter.rect_filled(
+            drop_zone,
+            DROP_ZONE_RADIUS,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 8),
+        );
+        paint_dashed_round_rect(
+            painter,
+            drop_zone,
+            DROP_ZONE_RADIUS,
+            egui::Stroke::new(2.0, egui::Color32::from_gray(120)),
+            7.0,
+            6.0,
+        );
+
+        // A plus made of two rounded bars, so it does not depend on font glyph coverage.
+        let plus_centre = drop_zone.center() - egui::vec2(0.0, 14.0);
+        let arm = 22.0;
+        let thickness = 6.0;
+        let ink = egui::Color32::from_gray(210);
+        painter.rect_filled(
+            egui::Rect::from_center_size(plus_centre, egui::vec2(arm * 2.0, thickness)),
+            thickness / 2.0,
+            ink,
+        );
+        painter.rect_filled(
+            egui::Rect::from_center_size(plus_centre, egui::vec2(thickness, arm * 2.0)),
+            thickness / 2.0,
+            ink,
+        );
+
+        painter.text(
+            egui::pos2(drop_zone.center().x, plus_centre.y + arm + 20.0),
+            egui::Align2::CENTER_CENTER,
+            "Drop images here",
+            egui::FontId::proportional(16.0),
+            egui::Color32::from_rgb(190, 190, 196),
+        );
+
         for (index, line) in [
-            "Click 'Select Photos' to choose 6–12 images.",
-            "…or drag photo files (or a folder) from Explorer onto this window.",
-            "Hover a photo for its action buttons: ⇄ swap, magnifier zoom, arrows move.",
-            "Click a photo, then drag its corners to zoom or its body to move it inside the frame.",
-            "Select a photo and press Delete to remove it from the collage.",
+            "…or click 'Select Photos' (6–12 images work best)",
+            "Hover a photo for its ⇄ / zoom / move buttons",
         ]
         .iter()
         .enumerate()
         {
             painter.text(
-                center + egui::vec2(0.0, -20.0 + index as f32 * 24.0),
+                egui::pos2(
+                    drop_zone.center().x,
+                    drop_zone.bottom() + 26.0 + index as f32 * 22.0,
+                ),
                 egui::Align2::CENTER_CENTER,
                 *line,
-                egui::FontId::proportional(15.0),
+                egui::FontId::proportional(14.0),
                 MUTED,
             );
         }
@@ -3204,12 +3357,12 @@ fn truncate_left(text: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
-/// Where the icon strip for a cell goes: centred on its top edge, kept inside the canvas.
+/// Where the icon strip for a cell goes: centred on the photo, kept inside the canvas.
 ///
 /// # What it does
-/// Computes the rounded group that holds the three buttons. Centring on the cell's top edge means
-/// the buttons are always adjacent to the photo they act on, and clamping to `canvas_rect` keeps
-/// them reachable for cells that sit against the page edge or are smaller than the strip.
+/// Centres the rounded group that holds the three buttons on the cell, on both axes, so the
+/// buttons always sit over the picture they act on. Clamping to `canvas_rect` keeps them reachable
+/// when a cell is smaller than the strip or hugs the page edge.
 ///
 /// # How to use
 /// ```ignore
@@ -3221,13 +3374,7 @@ fn truncate_left(text: &str, max_chars: usize) -> String {
 fn icon_group_rect(cell: egui::Rect, canvas: egui::Rect) -> egui::Rect {
     let width = 3.0 * ICON_SIZE + 2.0 * ICON_GAP + 2.0 * ICON_PAD;
     let height = ICON_SIZE + 2.0 * ICON_PAD;
-    let desired = egui::Rect::from_min_size(
-        egui::pos2(
-            cell.center().x - width / 2.0,
-            cell.top() + ICON_GAP.min(cell.height() / 2.0),
-        ),
-        egui::vec2(width, height),
-    );
+    let desired = egui::Rect::from_center_size(cell.center(), egui::vec2(width, height));
     // Keep the strip on screen even for tiny cells or cells hugging the page edge.
     let x = desired.left().clamp(
         canvas.left() + 4.0,
@@ -3792,6 +3939,46 @@ mod tests {
         assert_eq!(app.layout.len(), before_cells + 1, "one cell added");
         assert!(app.photos.last().unwrap().path.ends_with("dropped.png"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With room to spare, the strip must sit exactly in the middle of the photo.
+    #[test]
+    fn icon_strip_is_centred_on_the_cell() {
+        let canvas = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let cell = egui::Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(400.0, 300.0));
+        let group = icon_group_rect(cell, canvas);
+        assert!((group.center().x - cell.center().x).abs() < 0.01);
+        assert!((group.center().y - cell.center().y).abs() < 0.01);
+    }
+
+    /// The empty-state drop zone must be centred and stay inside the canvas.
+    #[test]
+    fn drop_zone_is_centred_and_fits() {
+        for (w, h) in [(1180.0, 800.0), (600.0, 400.0), (2400.0, 1500.0)] {
+            let canvas = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+            let zone = drop_zone_rect(canvas);
+            assert!((zone.center().x - canvas.center().x).abs() < 0.01);
+            assert!((zone.center().y - canvas.center().y).abs() < 0.01);
+            assert!(
+                canvas.contains_rect(zone),
+                "{zone:?} does not fit {canvas:?}"
+            );
+        }
+    }
+
+    /// The dotted-border path must be a closed loop that stays inside the rectangle.
+    #[test]
+    fn rounded_perimeter_is_closed_and_bounded() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(200.0, 120.0));
+        let path = rounded_perimeter(rect, 18.0, 8);
+        assert_eq!(path.len(), 4 * 9 + 1);
+        assert_eq!(path.first(), path.last());
+        for point in &path {
+            assert!(
+                rect.expand(0.5).contains(*point),
+                "{point:?} outside {rect:?}"
+            );
+        }
     }
 
     /// The icon strip must stay on screen and inside the canvas for any cell position or size.

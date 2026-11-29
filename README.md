@@ -29,12 +29,13 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 - **Aspect-aware matching** — slots and photos are both sorted by aspect ratio and paired, so
   portrait shots land in tall cells and landscape shots in wide ones.
 - **Add photos by dragging them in** — drop files (or a whole folder) from Explorer/Finder onto the
-  window. They are *added* to the collage: each new photo takes half of the largest cell, so the
-  photos already placed keep their cells and their framing.
-- **A visible button for every gesture** — hovering a photo shows three buttons over it: **⇄** to swap
-  it with another photo, a **magnifier** to zoom it inside its frame, and a **four-way arrow** to move
-  it inside its frame. Press and hold the button, drag, release. Nothing is started by dragging on a
-  photo body, so the three actions can't be confused with each other.
+  window. On an empty window a dashed "Drop images here" zone shows where; dropping while photos are
+  already placed *adds* to the collage (each new photo takes half of the largest cell) so nothing
+  already placed is lost.
+- **A visible button for every gesture** — hovering a photo shows three buttons in the middle of it:
+  **⇄** to swap it with another photo, a **magnifier** to zoom it inside its frame, and a
+  **four-way arrow** to move it inside its frame. Press and hold the button, drag, release. Nothing
+  is started by dragging on a photo body, so the three actions can't be confused with each other.
 - **Zoom and pan inside the frame** — the magnifier zooms up to 8× (drag up to zoom in, down to zoom
   out) and the arrows slide the photo within its frame (limited to the photo's own edges). Only the
   picture inside the cell changes; the grid never does. Escape cancels a gesture mid-drag, and
@@ -226,7 +227,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ## Development
 
 ```bash
-cargo test        # 55 unit tests: geometry, framing, deletion, overwrite prompts, drag-and-drop, page formats, saving
+cargo test        # 58 unit tests: geometry, framing, deletion, overwrite prompts, icon strip, drop zone, page formats, saving
 cargo clippy      # clean
 cargo fmt
 ```
