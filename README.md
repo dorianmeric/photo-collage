@@ -22,6 +22,28 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 +---------------------------+
 ```
 
+## Screenshots & demos
+
+The app with ten photos on an A4 portrait page:
+
+![PhotoCollage showing ten photos arranged in an A4 portrait collage](assets/screenshot.png)
+
+**Dragging a border.** Hovering a gutter fills it grey; dragging re-flows the two sides while you
+hold the button, and the new split locks in on release. ([full-quality webm](assets/border-resize.webm))
+
+![Dragging the border between two photos](assets/border-resize.gif)
+
+**Zooming and moving a photo inside its frame.** Hover a photo, then press and hold its magnifier
+(drag up-right to zoom in, down-left to zoom out) or its four-way arrow (drag to pan).
+([full-quality webm](assets/zoom-pan.webm))
+
+![Zooming and panning a photo inside its cell](assets/zoom-pan.gif)
+
+**Rerolling the layout.** Each press of *New Layout* picks a fresh seed and reshapes the whole grid,
+keeping the photos you already placed. ([full-quality webm](assets/new-layout.webm))
+
+![Pressing New Layout four times](assets/new-layout.gif)
+
 ## Features
 
 - **Randomised asymmetric grids** — recursive BSP splitting with jittered split points and
