@@ -19,11 +19,11 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use image::GenericImageView;
-use log::{debug, error, info, warn};
+use log::{debug, error, info, trace, warn};
 use rayon::prelude::*;
 
 use crate::cli::Config;
-use crate::grid::{self, Layout, MAX_DPI, MIN_DPI, Orientation};
+use crate::grid::{self, Axis, Divider, Layout, MAX_DPI, MIN_DPI, Orientation};
 use crate::logging::{self, Entry, LogStore};
 use crate::render::{self, CROP_ANCHOR_NAMES, CROP_ANCHORS};
 
@@ -59,11 +59,28 @@ struct PhotoItem {
 /// A drag in progress: which cell was grabbed, and which cell is currently underneath the cursor.
 #[derive(Clone, Copy, Debug)]
 struct DragState {
-    /// Cell the drag started from (never changes during a drag).
     source: usize,
     /// Cell the cursor is over right now, if it is a *different* cell. `None` means "dropped
     /// outside" and the release will cancel instead of swapping.
     target: Option<usize>,
+}
+
+/// A divider (border) drag in progress: which split is being moved and how far.
+#[derive(Clone, Debug)]
+struct ResizeState {
+    /// Path to the split inside the layout tree (see [`grid::Divider::path`]).
+    path: Vec<bool>,
+    /// Direction of the gutter: drives the cursor and which pointer axis is read.
+    axis: Axis,
+    /// Rectangle the split divides, in canvas pixels. Stable for the whole drag, because only this
+    /// split's own ratio changes (its ancestors are untouched).
+    area: grid::Slot,
+    /// Gutter width in canvas pixels, so the border stays centred under the cursor.
+    gutter_px: u32,
+    /// Ratio before the drag, restored if the drag is aborted (Escape or focus loss).
+    original_ratio: f32,
+    /// Ratio currently applied, used for the release message.
+    applied_ratio: f32,
 }
 
 /// Severity of the one-line status message.
@@ -244,7 +261,10 @@ pub struct CollageApp {
     /// First cell of a click-to-swap, or `None`.
     selection: Option<usize>,
     /// Active drag, or `None`.
+    /// Active drag of a *photo* between cells, or `None`.
     drag: Option<DragState>,
+    /// Active drag of a *divider* (border) between two cells, or `None`.
+    resize: Option<ResizeState>,
     /// One-line status for the status bar.
     status: Status,
     /// Background job in flight, if any.
@@ -259,6 +279,9 @@ pub struct CollageApp {
     log_revision: u64,
     /// Cached copy of the log for painting (refreshed only when the revision changes).
     log_snapshot: Vec<Entry>,
+    /// Cache of the page rectangle + scale last reported at trace level, so scale changes are
+    /// logged once instead of every frame.
+    last_page_debug: Option<(egui::Rect, f32)>,
     /// Whether the activity log panel is open.
     show_log: bool,
     /// When true the log panel hides Info/Debug/Trace lines.
@@ -315,6 +338,7 @@ impl CollageApp {
             last_seed: config.seed,
             selection: None,
             drag: None,
+            resize: None,
             status,
             job: None,
             output_path: config.output.clone(),
@@ -322,6 +346,7 @@ impl CollageApp {
             logs,
             log_revision: 0,
             log_snapshot: Vec::new(),
+            last_page_debug: None,
             show_log: config.dpi > WARN_DPI,
             log_errors_only: false,
         };
@@ -873,6 +898,8 @@ impl CollageApp {
 
         self.selection = None;
         self.drag = None;
+        // A resize is meaningless once the tree has been replaced.
+        self.resize = None;
         info!(
             "new layout: {} cells, {}×{} px at {} ppi, seed {used_seed} (reproduce with --seed {used_seed})",
             self.layout.len(),
@@ -909,6 +936,7 @@ impl CollageApp {
         self.layout.shuffle(&mut rng);
         self.selection = None;
         self.drag = None;
+        self.resize = None;
         info!("shuffled photo positions");
         self.status = Status::success("Shuffled the photos; the grid shape is unchanged.");
     }
@@ -994,6 +1022,223 @@ impl CollageApp {
             target: None,
         });
         debug!("drag started from cell {}", slot + 1);
+    }
+
+    /// Start dragging the divider (border) between two cells.
+    ///
+    /// # What it does
+    /// Remembers which split is being moved, its geometry (which cannot change during the drag,
+    /// since only this split's own ratio moves) and its current ratio so the drag can be undone.
+    /// Also cancels any pending photo selection or photo drag, so the two gestures can't overlap.
+    ///
+    /// # How to use
+    /// Called from [`Self::handle_divider_interactions`] when egui reports `drag_started` on a
+    /// gutter strip.
+    ///
+    /// # Output
+    /// `self.resize` becomes `Some`, which is what makes the gutter follow the cursor.
+    fn begin_resize(&mut self, divider: &Divider, gutter_px: u32) {
+        self.selection = None;
+        self.drag = None;
+        self.resize = Some(ResizeState {
+            path: divider.path.clone(),
+            axis: divider.axis,
+            area: divider.area,
+            gutter_px,
+            original_ratio: divider.ratio,
+            applied_ratio: divider.ratio,
+        });
+        debug!(
+            "resize started on divider {:?} ({:?} split at ratio {:.2})",
+            divider.path, divider.axis, divider.ratio
+        );
+    }
+
+    /// Move the divider being dragged to follow the pointer, and finish on release.
+    ///
+    /// # What it does
+    /// * While the button is held: converts the pointer position into a canvas coordinate, turns
+    ///   that into a ratio for the split being dragged, stores it with [`Layout::set_divider_ratio`]
+    ///   (which clamps so neither side can be crushed) and re-flows the grid. That is the "resize
+    ///   the rest of the grid, with the smallest change possible" step: only the subtrees below
+    ///   this split change size, and they do so proportionally.
+    /// * On release: keeps the result and reports it (nothing else to commit — the layout was
+    ///   already updated live, this is just the lock-in point).
+    /// * On abort (Escape, focus loss): restores the original ratio and re-flows back.
+    ///
+    /// # How to use
+    /// Called every frame from [`Self::canvas_ui`] while a layout is on screen; a no-op unless a
+    /// divider drag is in progress.
+    ///
+    /// # Output
+    /// Mutates `self.resize` and `self.layout` (ratios + slots).
+    fn update_resize(&mut self, ui: &egui::Ui, page_min: egui::Pos2, scale: f32) {
+        let Some(state) = self.resize.clone() else {
+            return;
+        };
+
+        ui.ctx().set_cursor_icon(match state.axis {
+            Axis::Vertical => egui::CursorIcon::ResizeHorizontal,
+            Axis::Horizontal => egui::CursorIcon::ResizeVertical,
+        });
+
+        // Pointer -> canvas pixels for the axis this split runs along.
+        if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+            let along = match state.axis {
+                Axis::Vertical => (pointer.x - page_min.x) / scale,
+                Axis::Horizontal => (pointer.y - page_min.y) / scale,
+            };
+            // `first_len` is what the ratio decides; centre the gutter on the cursor so the border
+            // tracks the pointer instead of lagging half a gutter behind it.
+            let ratio = ratio_for_pointer(
+                state.axis,
+                state.area,
+                state.gutter_px,
+                pointer,
+                page_min,
+                scale,
+            );
+
+            let applied = self.layout.set_divider_ratio(&state.path, ratio);
+            self.layout
+                .reflow(self.canvas_px(), self.margin_px(), self.gutter_px());
+            if let Some(resize) = self.resize.as_mut() {
+                resize.applied_ratio = applied;
+            }
+            trace!(
+                "divider {:?} ratio -> {applied:.3} (pointer {:.0})",
+                state.path,
+                match state.axis {
+                    Axis::Vertical => along,
+                    Axis::Horizontal => along,
+                }
+            );
+        }
+
+        let released = ui
+            .ctx()
+            .input(|input| input.pointer.button_released(egui::PointerButton::Primary));
+        let aborted = ui.ctx().input(|input| {
+            !input.pointer.primary_down() || !input.focused || input.key_pressed(egui::Key::Escape)
+        });
+
+        if released {
+            let finished = self.resize.take().expect("resize state was just read");
+            // Read the ratio back from the tree: that is the value the export will use.
+            let locked = self
+                .layout
+                .divider_ratio(&finished.path)
+                .unwrap_or(finished.applied_ratio);
+            let change = locked - finished.original_ratio;
+            info!(
+                "border resized: divider {:?} {:.2} -> {:.2} ({:+.0}% of the split)",
+                finished.path,
+                finished.original_ratio,
+                locked,
+                change * 100.0
+            );
+            self.status = Status::success("Border moved — the rest of the grid re-flowed to fit.");
+        } else if aborted {
+            // Put the split back where it was, so Escape really means "never mind".
+            self.layout
+                .set_divider_ratio(&state.path, state.original_ratio);
+            self.layout
+                .reflow(self.canvas_px(), self.margin_px(), self.gutter_px());
+            self.resize = None;
+            debug!("resize aborted, divider restored");
+            self.status = Status::info("Resize cancelled — the grid was left as it was.");
+        }
+    }
+
+    /// Handle hover and drag-start for the cell borders.
+    ///
+    /// # What it does
+    /// Each divider gets a small interaction area around its gutter strip (inflated so a 4 mm gap
+    /// stays easy to grab when the page is scaled down). Hovering fills the strip grey via the
+    /// returned index and shows a resize cursor; starting a drag there begins a resize.
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] before the cell interactions, with the dividers and their
+    /// screen-space strips for the current frame.
+    ///
+    /// # Output
+    /// `Some(index)` of the divider under the cursor (for the grey fill), and may set `self.resize`.
+    fn handle_divider_interactions(
+        &mut self,
+        ui: &mut egui::Ui,
+        dividers: &[Divider],
+        screen_strips: &[egui::Rect],
+    ) -> Option<usize> {
+        // While a divider or a photo is being dragged, hovering must not steal the cursor back.
+        if self.resize.is_some() {
+            return None;
+        }
+
+        let mut hovered = None;
+        let mut started = None;
+        for (index, strip) in screen_strips.iter().enumerate() {
+            let response = ui.interact(
+                *strip,
+                ui.scope_id().with(("divider", index)),
+                egui::Sense::click_and_drag(),
+            );
+            if response.hovered() {
+                hovered = Some(index);
+                ui.ctx().set_cursor_icon(match dividers[index].axis {
+                    Axis::Vertical => egui::CursorIcon::ResizeHorizontal,
+                    Axis::Horizontal => egui::CursorIcon::ResizeVertical,
+                });
+            }
+            if response.drag_started() {
+                started = Some(index);
+            }
+        }
+
+        if let Some(index) = started {
+            let gutter_px = self.gutter_px();
+            self.begin_resize(&dividers[index], gutter_px);
+            return hovered;
+        }
+
+        hovered
+    }
+
+    /// Fill the hovered or dragged border with grey.
+    ///
+    /// # What it does
+    /// Paints the gutter strip in grey — light grey while merely hovered, darker while it is being
+    /// dragged — so it is obvious which border will move. The strip is the real gap between two
+    /// cells, so no photo pixels are covered.
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] after the photos are painted.
+    ///
+    /// # Output
+    /// Draws at most one rectangle.
+    fn paint_divider_fill(
+        &self,
+        painter: &egui::Painter,
+        dividers: &[Divider],
+        screen_strips: &[egui::Rect],
+        hovered: Option<usize>,
+    ) {
+        let dragged = self
+            .resize
+            .as_ref()
+            .and_then(|state| dividers.iter().position(|d| d.path == state.path));
+        let Some(index) = dragged.or(hovered) else {
+            return;
+        };
+        let Some(strip) = screen_strips.get(index) else {
+            return;
+        };
+
+        let colour = if dragged.is_some() {
+            egui::Color32::from_gray(150)
+        } else {
+            egui::Color32::from_gray(190)
+        };
+        painter.rect_filled(*strip, 0.0, colour);
     }
 
     /// Track the dragged cell under the cursor and commit (or cancel) the swap on release.
@@ -1792,6 +2037,20 @@ impl CollageApp {
         );
         painter.rect_filled(page, 1.0, egui::Color32::WHITE);
 
+        // Report the on-screen page geometry whenever it changes: this is what "my collage is
+        // scaled/cropped oddly" investigations need, and it keeps -vvv useful for debugging.
+        if self.last_page_debug != Some((page, scale)) {
+            self.last_page_debug = Some((page, scale));
+            trace!(
+                "page rect {:.1},{:.1} {:.1}x{:.1} (points) scale {scale:.4} px_per_point {:.2}",
+                page.min.x,
+                page.min.y,
+                page.width(),
+                page.height(),
+                ui.ctx().pixels_per_point()
+            );
+        }
+
         // Cell rectangles in screen space, cached for interaction + painting.
         let slot_rects: Vec<egui::Rect> = self
             .layout
@@ -1805,13 +2064,40 @@ impl CollageApp {
             })
             .collect();
 
+        // Cell borders (the gutter bands) in screen space. Hit areas are inflated a few pixels
+        // along the drag axis so a thin gap is still easy to grab on a scaled-down page; the grey
+        // fill itself uses the real strip so no photo pixels get covered.
+        let dividers =
+            self.layout
+                .dividers((canvas_w, canvas_h), self.margin_px(), self.gutter_px());
+        let divider_strips: Vec<egui::Rect> = dividers
+            .iter()
+            .map(|divider| {
+                let strip = egui::Rect::from_min_size(
+                    page.min + egui::vec2(divider.strip.x as f32, divider.strip.y as f32) * scale,
+                    egui::vec2(divider.strip.w as f32, divider.strip.h as f32) * scale,
+                );
+                match divider.axis {
+                    Axis::Vertical => strip.expand2(egui::vec2(4.0, 0.0)),
+                    Axis::Horizontal => strip.expand2(egui::vec2(0.0, 4.0)),
+                }
+            })
+            .collect();
+
         // Interaction is disabled while a job runs: swapping cells that are being exported would
         // be confusing even though the export uses a snapshot.
+        let mut hovered_divider = None;
         if self.job.is_none() {
-            self.handle_slot_interactions(ui, &slot_rects);
+            hovered_divider = self.handle_divider_interactions(ui, &dividers, &divider_strips);
+            self.update_resize(ui, page.min, scale);
+            // A live resize owns the pointer; don't let cell clicks/drags fight it.
+            if self.resize.is_none() {
+                self.handle_slot_interactions(ui, &slot_rects);
+            }
         }
 
         self.paint_slots(&painter, &slot_rects);
+        self.paint_divider_fill(&painter, &dividers, &divider_strips, hovered_divider);
         self.paint_drag_hint(ui);
         self.paint_busy_overlay(ui, page);
     }
@@ -1894,6 +2180,42 @@ fn page_memory_mb(width: u32, height: u32) -> f64 {
     (width as f64 * height as f64 * 3.0) / (1024.0 * 1024.0)
 }
 
+/// Turn a pointer position into a split ratio for a divider drag.
+///
+/// # What it does
+/// Maps screen coordinates back into canvas pixels, subtracts the split's origin along the drag
+/// axis, and centres the gutter under the cursor before dividing by the usable length. Centring
+/// matters: without it the border would jump half a gutter as soon as the drag starts.
+///
+/// # How to use
+/// ```ignore
+/// let ratio = ratio_for_pointer(axis, divider.area, gutter_px, pointer, page.min, scale);
+/// let applied = layout.set_divider_ratio(&divider.path, ratio); // clamps
+/// ```
+///
+/// # Output
+/// An unclamped ratio (may be negative or > 1); [`Layout::set_divider_ratio`] is what keeps it in
+/// `MIN_RATIO..=MAX_RATIO`.
+fn ratio_for_pointer(
+    axis: Axis,
+    area: grid::Slot,
+    gutter_px: u32,
+    pointer: egui::Pos2,
+    page_min: egui::Pos2,
+    scale: f32,
+) -> f32 {
+    let canvas = egui::pos2(
+        (pointer.x - page_min.x) / scale,
+        (pointer.y - page_min.y) / scale,
+    );
+    let (along, origin, length) = match axis {
+        Axis::Vertical => (canvas.x, area.x as f32, area.w as f32),
+        Axis::Horizontal => (canvas.y, area.y as f32, area.h as f32),
+    };
+    let available = (length - gutter_px as f32).max(1.0);
+    (along - origin - gutter_px as f32 / 2.0) / available
+}
+
 /// Normalize a path returned by the native save dialog to a format the writer supports.
 ///
 /// # What it does
@@ -1932,5 +2254,109 @@ fn ensure_image_extension(path: PathBuf) -> PathBuf {
             normalized.display()
         );
         normalized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::{MAX_RATIO, MIN_RATIO, Orientation, make_rng};
+
+    /// The border must sit under the cursor, not half a gutter away from it.
+    #[test]
+    fn ratio_for_pointer_centres_the_gutter_on_the_cursor() {
+        let area = grid::Slot {
+            x: 100,
+            y: 0,
+            w: 1000,
+            h: 500,
+        };
+        let page_min = egui::Pos2::ZERO;
+
+        // Middle of the split: available = 1000 - 40 = 960, so the 40 px gutter spans 480..520.
+        let ratio = ratio_for_pointer(
+            Axis::Vertical,
+            area,
+            40,
+            egui::pos2(100.0 + 480.0 + 20.0, 0.0),
+            page_min,
+            1.0,
+        );
+        assert!((ratio - 0.5).abs() < 1e-5, "ratio = {ratio}");
+
+        // Hovering the very start of the split means "first side as small as possible".
+        let ratio = ratio_for_pointer(
+            Axis::Vertical,
+            area,
+            40,
+            egui::pos2(100.0 + 20.0, 0.0),
+            page_min,
+            1.0,
+        );
+        assert!(ratio.abs() < 1e-5, "ratio = {ratio}");
+
+        // The same maths has to work vertically, and through a scaled-down preview:
+        // available = 500 - 40 = 460, so the middle of the gutter is at y = 230 + 20 = 250.
+        let ratio = ratio_for_pointer(
+            Axis::Horizontal,
+            area,
+            40,
+            egui::pos2(0.0, 250.0 * 0.5),
+            page_min,
+            0.5,
+        );
+        assert!((ratio - 0.5).abs() < 1e-5, "ratio = {ratio}");
+    }
+
+    /// Sweeping a border across the page must never break the tiling or leave the page.
+    #[test]
+    fn dragging_a_border_keeps_the_page_tiled() {
+        let canvas = Orientation::Portrait.canvas_px(300);
+        let (mut rng, _) = make_rng(Some(1234));
+        let mut layout = grid::build_layout(&[1.0; 6], canvas, 118, 47, &mut rng);
+        let divider = layout.dividers(canvas, 118, 47).remove(0);
+
+        let scale = 0.2;
+        for step in 0..=20 {
+            // Drag from the start of the split to its end, the way a mouse would.
+            let along = divider.area.x as f32 + divider.area.w as f32 * step as f32 / 20.0;
+            let pointer = egui::pos2(along * scale, 0.0);
+            let ratio = ratio_for_pointer(
+                divider.axis,
+                divider.area,
+                47,
+                pointer,
+                egui::Pos2::ZERO,
+                scale,
+            );
+
+            let applied = layout.set_divider_ratio(&divider.path, ratio);
+            layout.reflow(canvas, 118, 47);
+            assert!((MIN_RATIO..=MAX_RATIO).contains(&applied));
+
+            // Inside the printable area, never degenerate...
+            for slot in &layout.slots {
+                assert!(slot.w >= 1 && slot.h >= 1, "degenerate cell {slot:?}");
+                assert!(slot.x >= 118 && slot.y >= 118);
+                assert!(
+                    slot.x + slot.w <= canvas.0 - 118,
+                    "{slot:?} leaves the page"
+                );
+                assert!(
+                    slot.y + slot.h <= canvas.1 - 118,
+                    "{slot:?} leaves the page"
+                );
+            }
+            // ...and never overlapping.
+            for (index, slot) in layout.slots.iter().enumerate() {
+                for other in &layout.slots[index + 1..] {
+                    let overlap = slot.x < other.x + other.w
+                        && other.x < slot.x + slot.w
+                        && slot.y < other.y + other.h
+                        && other.y < slot.y + slot.h;
+                    assert!(!overlap, "{slot:?} overlaps {other:?} at step {step}");
+                }
+            }
+        }
     }
 }

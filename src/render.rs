@@ -459,6 +459,7 @@ mod tests {
             }],
             assignment: vec![0],
             crop: vec![0],
+            tree: None,
         };
         let jobs = jobs_for(&layout, std::slice::from_ref(&source));
         let outcome = render_collage(&jobs, (300, 300), |_, _| {});

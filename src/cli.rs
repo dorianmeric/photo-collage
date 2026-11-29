@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
 
-use crate::grid::{self, MAX_DPI, MIN_DPI, Orientation};
+use crate::grid::{self, MAX_DPI, MIN_DPI, Orientation, PageFormat, PageSize};
 use crate::logging;
 
 /// Photos fewer than this look sparse; more than the upper bound makes slivers. Used for the
@@ -29,6 +29,32 @@ impl From<OrientationArg> for Orientation {
         match value {
             OrientationArg::Portrait => Self::Portrait,
             OrientationArg::Landscape => Self::Landscape,
+        }
+    }
+}
+
+/// Sheet format as a CLI value (`a4`, `letter`, `16x9`, `square`).
+///
+/// `us-letter` and `16:9` are accepted as aliases so the obvious spellings work too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FormatArg {
+    #[value(name = "a4")]
+    A4,
+    #[value(name = "letter", alias = "us-letter", alias = "usletter")]
+    Letter,
+    #[value(name = "16x9", alias = "16:9", alias = "wide")]
+    Wide16x9,
+    #[value(name = "square")]
+    Square,
+}
+
+impl From<FormatArg> for PageFormat {
+    fn from(value: FormatArg) -> Self {
+        match value {
+            FormatArg::A4 => Self::A4,
+            FormatArg::Letter => Self::UsLetter,
+            FormatArg::Wide16x9 => Self::Wide16x9,
+            FormatArg::Square => Self::Square,
         }
     }
 }
@@ -94,6 +120,10 @@ pub struct Args {
     #[arg(long)]
     pub export: bool,
 
+    /// Sheet format: what shape of page to lay out for.
+    #[arg(long, value_enum, default_value_t = FormatArg::A4)]
+    pub format: FormatArg,
+
     /// Paper orientation.
     #[arg(short = 'O', long, value_enum, default_value_t = OrientationArg::Portrait)]
     pub orientation: OrientationArg,
@@ -135,7 +165,9 @@ pub struct Config {
     pub output: Option<PathBuf>,
     /// `true` when `--export` was passed: render and exit, no window.
     pub headless: bool,
-    /// Paper orientation.
+    /// Page format (A4, US Letter, 16:9, Square).
+    pub format: PageFormat,
+    /// Portrait or landscape.
     pub orientation: Orientation,
     /// Page margin, millimetres.
     pub margin_mm: f32,
@@ -148,9 +180,14 @@ pub struct Config {
 }
 
 impl Config {
-    /// Export canvas size in pixels for the configured orientation and DPI.
+    /// The page this configuration describes.
+    pub fn page(&self) -> PageSize {
+        PageSize::new(self.format, self.orientation)
+    }
+
+    /// Export canvas size in pixels for the configured page and DPI.
     pub fn canvas_px(&self) -> (u32, u32) {
-        self.orientation.canvas_px(self.dpi)
+        self.page().canvas_px(self.dpi)
     }
 
     /// Page margin in pixels at the configured DPI.
@@ -232,12 +269,14 @@ impl Config {
         }
 
         // 4. The margin must leave a usable printable area on the *short* side of the sheet.
-        let (page_w_mm, page_h_mm) = args.orientation.into_orientation().page_mm();
-        let short_side = page_w_mm.min(page_h_mm);
+        let page = PageSize::new(args.format.into(), args.orientation.into());
+        let short_side = page.short_side_mm();
         if args.margin_mm * 2.0 >= short_side {
             return Err(CliError::new(format!(
-                "--margin-mm {} leaves no printable area on the {:.0} mm side of the page",
-                args.margin_mm, short_side
+                "--margin-mm {} leaves no printable area on the {:.0} mm side of a {} page",
+                args.margin_mm,
+                short_side,
+                page.format.label()
             ))
             .with_hint(format!(
                 "use a margin below {:.0} mm (default is 10)",
@@ -249,6 +288,7 @@ impl Config {
             photos: args.photos.clone(),
             output,
             headless: args.export,
+            format: args.format.into(),
             orientation: args.orientation.into(),
             margin_mm: args.margin_mm,
             gap_mm: args.gap_mm,

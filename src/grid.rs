@@ -1,22 +1,84 @@
 //! Page geometry: turns a page size plus a list of photo shapes into slot rectangles.
 //!
-//! The whole layout problem lives here so that both front-ends (the GUI in [`crate::app`] and
-//! the headless exporter in [`crate::main`]) produce exactly the same grid for the same seed.
+//! The whole layout problem lives here so that both front-ends (the GUI in [`crate::app`] and the
+//! headless exporter in [`crate::main`]) produce exactly the same grid for the same seed.
 //!
-//! Two ideas do the heavy lifting:
+//! Three ideas do the heavy lifting:
 //!
-//! 1. [`split_bsp`] recursively cuts the printable area in half, alternating cut direction and
+//! 1. [`build_node`] recursively cuts the printable area in half, alternating cut direction and
 //!    jittering the cut point. The result is the deliberately lopsided "editorial" grid instead
-//!    of an even table of cells.
-//! 2. [`pair_by_aspect`] then sorts both the slots and the photos by aspect ratio and zips them,
-//!    so portrait photos land in tall slots and landscape photos land in wide ones.
+//!    of an even table of cells. The cuts are kept as a [`Node`] tree, not thrown away.
+//! 2. [`pair_by_aspect`] sorts both the slots and the photos by aspect ratio and zips them, so
+//!    portrait photos land in tall slots and landscape photos land in wide ones.
+//! 3. Because the tree is retained, every divider (gutter) can be listed with [`Layout::dividers`]
+//!    and moved with [`Layout::set_divider_ratio`] + [`Layout::reflow`]. Moving one split re-flows
+//!    only the geometry below it, which is what makes the GUI's border dragging feel local: the
+//!    cells on either side change size, everything else keeps its proportions.
 
 use rand::rngs::StdRng;
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand::{RngExt, SeedableRng};
 
-/// Portrait vs. landscape sheet. Only A4 is supported, but everything downstream just asks
-/// [`Orientation::canvas_px`] for pixels, so adding another size is a local change.
+/// Sheet format: which shape of paper the collage is laid out for.
+///
+/// A4 and US Letter are real print sizes with their true millimetre dimensions, so a margin in
+/// millimetres means the same thing on paper as it does on screen. `Wide16x9` and `Square` are
+/// screen/photo formats, so they get a nominal physical size (the A4 long edge, and the A4 width)
+/// to keep millimetres and PPI consistent across every format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageFormat {
+    A4,
+    UsLetter,
+    Wide16x9,
+    Square,
+}
+
+impl PageFormat {
+    /// Every format, in the order the GUI and the help text list them.
+    pub const ALL: [Self; 4] = [Self::A4, Self::UsLetter, Self::Wide16x9, Self::Square];
+
+    /// Human-readable name, used in the combo box, the status bar and the CLI help.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::A4 => "A4",
+            Self::UsLetter => "US Letter",
+            Self::Wide16x9 => "16:9",
+            Self::Square => "Square",
+        }
+    }
+
+    /// Short, lowercase identifier — the `--format` value and what goes in log lines.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::A4 => "a4",
+            Self::UsLetter => "letter",
+            Self::Wide16x9 => "16x9",
+            Self::Square => "square",
+        }
+    }
+
+    /// The sheet in millimetres, portrait (width, height).
+    ///
+    /// # How to use
+    /// `PageFormat::UsLetter.portrait_mm()` returns `(215.9, 279.4)` — 8.5 × 11 inches.
+    ///
+    /// # Output
+    /// `(width_mm, height_mm)` with `height >= width`.
+    pub fn portrait_mm(self) -> (f32, f32) {
+        match self {
+            // ISO 216 A4.
+            Self::A4 => (210.0, 297.0),
+            // 8.5 in × 11 in, in millimetres.
+            Self::UsLetter => (215.9, 279.4),
+            // 16:9 with the A4 long edge, so it is 297 mm tall when portrait.
+            Self::Wide16x9 => (297.0 * 9.0 / 16.0, 297.0),
+            // A square with the A4 width.
+            Self::Square => (210.0, 210.0),
+        }
+    }
+}
+
+/// Which way the sheet is turned: it decides whether the format's width or height goes first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Orientation {
     Portrait,
@@ -24,11 +86,6 @@ pub enum Orientation {
 }
 
 impl Orientation {
-    /// A4 in millimetres (width, height) for the portrait case.
-    pub const A4_PORTRAIT_MM: (f32, f32) = (210.0, 297.0);
-    /// A4 in millimetres (width, height) for the landscape case.
-    pub const A4_LANDSCAPE_MM: (f32, f32) = (297.0, 210.0);
-
     /// Human-readable name, used in the GUI combo box, the status bar and the CLI help.
     pub fn label(self) -> &'static str {
         match self {
@@ -37,27 +94,68 @@ impl Orientation {
         }
     }
 
-    /// The sheet size in millimetres as `(width, height)`.
+    /// Lay a portrait `(width, height)` pair out on this orientation.
     ///
     /// # How to use
-    /// `Orientation::Landscape.page_mm()` returns `(297.0, 210.0)`.
-    pub fn page_mm(self) -> (f32, f32) {
+    /// `Orientation::Landscape.arrange((210.0, 297.0))` returns `(297.0, 210.0)`.
+    pub fn arrange(self, portrait_mm: (f32, f32)) -> (f32, f32) {
         match self {
-            Self::Portrait => Self::A4_PORTRAIT_MM,
-            Self::Landscape => Self::A4_LANDSCAPE_MM,
+            Self::Portrait => portrait_mm,
+            Self::Landscape => (portrait_mm.1, portrait_mm.0),
         }
+    }
+}
+
+/// A concrete page: format plus orientation. This is what the canvas size is computed from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageSize {
+    pub format: PageFormat,
+    pub orientation: Orientation,
+}
+
+impl PageSize {
+    /// A new page of `format`, turned `orientation`.
+    pub fn new(format: PageFormat, orientation: Orientation) -> Self {
+        Self {
+            format,
+            orientation,
+        }
+    }
+
+    /// A4 portrait — the default page.
+    pub fn a4_portrait() -> Self {
+        Self::new(PageFormat::A4, Orientation::Portrait)
+    }
+
+    /// The sheet in millimetres as `(width, height)`, already turned.
+    ///
+    /// # How to use
+    /// `PageSize::new(PageFormat::UsLetter, Orientation::Landscape).mm()` → `(279.4, 215.9)`.
+    pub fn mm(self) -> (f32, f32) {
+        self.orientation.arrange(self.format.portrait_mm())
+    }
+
+    /// The shorter side of the sheet in millimetres (the margin limit).
+    pub fn short_side_mm(self) -> f32 {
+        let (width, height) = self.mm();
+        width.min(height)
     }
 
     /// The export canvas size in whole pixels at the given print resolution.
     ///
     /// # How to use
-    /// `Orientation::Portrait.canvas_px(300)` yields `(2480, 3508)` — a true 300 PPI A4 page.
+    /// `PageSize::a4_portrait().canvas_px(300)` yields `(2480, 3508)` — a true 300 PPI A4 page.
     ///
     /// # Output
     /// `(width_px, height_px)`; never zero (a 1 DPI request still yields a 1-pixel-tall page).
     pub fn canvas_px(self, dpi: u32) -> (u32, u32) {
-        let (w_mm, h_mm) = self.page_mm();
+        let (w_mm, h_mm) = self.mm();
         (mm_to_px(w_mm, dpi), mm_to_px(h_mm, dpi))
+    }
+
+    /// "A4 portrait", "US Letter landscape", … — for logs and the status bar.
+    pub fn label(self) -> String {
+        format!("{} {}", self.format.label(), self.orientation.label())
     }
 }
 
@@ -67,6 +165,17 @@ pub const MIN_DPI: u32 = 72;
 /// Highest print resolution the app accepts. An A4 page is about 420 MB of RGB pixels at this
 /// size, which is why the GUI warns above 600 ppi.
 pub const MAX_DPI: u32 = 1200;
+
+/// How much of a split a side must keep when the user drags a divider: 8% of the usable length.
+/// This is what stops a border drag from crushing a column to zero pixels.
+pub const MIN_RATIO: f32 = 0.08;
+
+/// Largest share one side of a split can take (the mirror of [`MIN_RATIO`]).
+pub const MAX_RATIO: f32 = 1.0 - MIN_RATIO;
+
+/// The band generated layouts keep their split points in. Tighter than the drag limits so the
+/// first grid always looks deliberate rather than accidental.
+const GENERATED_RATIO_RANGE: std::ops::RangeInclusive<f32> = 0.32..=0.68;
 
 /// Convert millimetres to whole pixels at `dpi`.
 ///
@@ -103,10 +212,70 @@ impl Slot {
     pub fn area(&self) -> u64 {
         self.w as u64 * self.h as u64
     }
+
+    /// True when the two rectangles share at least one pixel (used by the layout tests).
+    #[cfg(test)]
+    fn overlaps(&self, other: &Slot) -> bool {
+        self.x < other.x + other.w
+            && other.x < self.x + self.w
+            && self.y < other.y + other.h
+            && other.y < self.y + self.h
+    }
 }
 
-/// A complete, renderable arrangement: the cells, which photo sits in each cell, and the crop
-/// anchor chosen for each cell.
+/// Which way a split divides its rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    /// Left | Right — the gutter is a vertical band.
+    Vertical,
+    /// Top / Bottom — the gutter is a horizontal band.
+    Horizontal,
+}
+
+/// One retained cut of the layout tree.
+///
+/// `ratio` is the share of the *available* length (rectangle minus gutter) given to `first`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Split {
+    pub axis: Axis,
+    pub ratio: f32,
+    pub first: Box<Node>,
+    pub second: Box<Node>,
+}
+
+/// A node of the layout tree: either a cell or a cut dividing two subtrees.
+///
+/// The tree is what makes dividers draggable: [`Layout::reflow`] re-derives every rectangle from
+/// it, so changing one [`Split::ratio`] resizes exactly the two sides of that cut.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Node {
+    /// A cell; `slot` is the index into [`Layout::slots`].
+    Leaf { slot: usize },
+    /// A cut between two subtrees.
+    Split(Split),
+}
+
+/// A divider the user can drag, as seen from the current geometry.
+///
+/// All rectangles are in canvas pixels. `path` locates the [`Split`] inside the tree
+/// (`false` = first child, `true` = second child), which is how the GUI keeps hold of "the same"
+/// divider across frames and across re-flows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Divider {
+    /// Location of the split in the tree.
+    pub path: Vec<bool>,
+    /// Direction of the gutter.
+    pub axis: Axis,
+    /// The gutter strip itself — the band the user hovers over and that gets filled in grey.
+    pub strip: Slot,
+    /// The rectangle the split divides, used to turn a pointer position into a ratio.
+    pub area: Slot,
+    /// Current share of the first side (identical to [`Split::ratio`]).
+    pub ratio: f32,
+}
+
+/// A complete, renderable arrangement: the cells, which photo sits in each cell, the crop anchor
+/// chosen for each cell, and the split tree they were derived from.
 ///
 /// `assignment[slot] -> photo index` and `crop[slot] -> index into [`crate::render::CROP_ANCHORS`]`.
 /// All three vectors have the same length (`slots.len()`).
@@ -115,6 +284,8 @@ pub struct Layout {
     pub slots: Vec<Slot>,
     pub assignment: Vec<usize>,
     pub crop: Vec<usize>,
+    /// Retained cut tree; `None` for an empty layout. Every non-empty layout has one.
+    pub tree: Option<Node>,
 }
 
 impl Layout {
@@ -165,6 +336,114 @@ impl Layout {
     pub fn shuffle(&mut self, rng: &mut StdRng) {
         self.assignment.shuffle(rng);
     }
+
+    /// The printable rectangle for the given canvas and margin.
+    ///
+    /// # Output
+    /// The inner page rectangle in canvas pixels, never degenerate (`.max(1)`).
+    fn inner_rect(canvas: (u32, u32), margin_px: u32) -> Slot {
+        Slot {
+            x: margin_px,
+            y: margin_px,
+            w: canvas.0.saturating_sub(margin_px.saturating_mul(2)).max(1),
+            h: canvas.1.saturating_sub(margin_px.saturating_mul(2)).max(1),
+        }
+    }
+
+    /// Recompute `slots` from the retained tree.
+    ///
+    /// # What it does
+    /// Walks the [`Node`] tree, applying [`split_rect`] at every cut, and overwrites each cell
+    /// rectangle. This is the operation that turns "the user dragged a border" into "the grid
+    /// changed": only the geometry below the dragged split is recomputed, and everything stays
+    /// tiled inside the page.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// layout.set_divider_ratio(&divider.path, 0.62);
+    /// layout.reflow(canvas, margin_px, gutter_px); // slots now reflect the new ratio
+    /// ```
+    ///
+    /// # Output
+    /// Mutates `self.slots` in place. Assignment and crop anchors are untouched, so each cell keeps
+    /// its photo and focal point while it grows or shrinks.
+    pub fn reflow(&mut self, canvas: (u32, u32), margin_px: u32, gutter_px: u32) {
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        // `tree` borrows `self.tree`, `slots` borrows `self.slots`: disjoint fields, so this is fine.
+        flatten_node(
+            tree,
+            Self::inner_rect(canvas, margin_px),
+            gutter_px,
+            &mut self.slots,
+        );
+    }
+
+    /// List every draggable divider of the current layout.
+    ///
+    /// # What it does
+    /// Walks the tree, and for each split reports the gutter strip it produces plus the rectangle
+    /// it divides. A layout with `n` cells always has `n - 1` dividers.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// for divider in layout.dividers(canvas, margin_px, gutter_px) {
+    ///     if pointer_in(divider.strip) { /* highlight it, start a drag with its path */ }
+    /// }
+    /// ```
+    ///
+    /// # Output
+    /// Dividers in depth-first tree order (parents before children).
+    pub fn dividers(&self, canvas: (u32, u32), margin_px: u32, gutter_px: u32) -> Vec<Divider> {
+        let mut dividers = Vec::new();
+        if let Some(tree) = self.tree.as_ref() {
+            let mut path = Vec::new();
+            collect_dividers(
+                tree,
+                Self::inner_rect(canvas, margin_px),
+                gutter_px,
+                &mut path,
+                &mut dividers,
+            );
+        }
+        dividers
+    }
+
+    /// Move the divider at `path` to a new ratio, clamped to the draggable range.
+    ///
+    /// # What it does
+    /// Writes `ratio` into the matching [`Split`], clamped to `MIN_RATIO..=MAX_RATIO` so neither
+    /// side can be squeezed to nothing. It does **not** recompute the slots — call
+    /// [`Layout::reflow`] afterwards (the GUI does both in one step while the mouse is held).
+    ///
+    /// # How to use
+    /// ```ignore
+    /// let applied = layout.set_divider_ratio(&divider.path, 0.55);
+    /// layout.reflow(canvas, margin_px, gutter_px);
+    /// ```
+    ///
+    /// # Output
+    /// The ratio that was actually stored (after clamping), or the clamped input when the path
+    /// does not exist.
+    pub fn set_divider_ratio(&mut self, path: &[bool], ratio: f32) -> f32 {
+        let clamped = ratio.clamp(MIN_RATIO, MAX_RATIO);
+        if let Some(tree) = self.tree.as_mut()
+            && let Some(split) = split_at_path_mut(tree, path)
+        {
+            split.ratio = clamped;
+        }
+        clamped
+    }
+
+    /// Look up the current ratio stored at `path`.
+    ///
+    /// # Output
+    /// `Some(ratio)` for a valid divider path, `None` otherwise (e.g. after the grid was rerolled).
+    pub fn divider_ratio(&self, path: &[bool]) -> Option<f32> {
+        let tree = self.tree.as_ref()?;
+        split_at_path(tree, path).map(|split| split.ratio)
+    }
 }
 
 /// Build a random number generator, optionally from a fixed seed.
@@ -192,7 +471,8 @@ pub fn make_rng(seed: Option<u64>) -> (StdRng, u64) {
 ///
 /// # What it does
 /// 1. Draws a weight per photo (a quarter of them are "heroes" and get roughly twice the area).
-/// 2. Cuts the printable area into exactly `aspects.len()` slots with [`split_bsp`].
+/// 2. Recursively cuts the printable area with [`build_node`], collecting one slot per weight and
+///    keeping the cut tree so dividers can be dragged later.
 /// 3. Matches slots to photos by aspect ratio with [`pair_by_aspect`].
 /// 4. Starts every cell at the centred crop anchor (`0`).
 ///
@@ -203,8 +483,8 @@ pub fn make_rng(seed: Option<u64>) -> (StdRng, u64) {
 /// ```
 ///
 /// # Output
-/// A [`Layout`] whose `slots`, `assignment` and `crop` all have `aspects.len()` entries. An empty
-/// input yields an empty layout.
+/// A [`Layout`] whose `slots`, `assignment` and `crop` all have `aspects.len()` entries, plus the
+/// `tree` they came from. An empty input yields an empty layout.
 pub fn build_layout(
     aspects: &[f32],
     canvas: (u32, u32),
@@ -217,33 +497,21 @@ pub fn build_layout(
         return Layout::default();
     }
 
-    // Printable area = page minus margins on both sides. `saturating_sub` keeps a silly margin
-    // from underflowing, and `.max(1)` guarantees a non-degenerate rectangle to split.
-    let inner_w = canvas.0.saturating_sub(margin_px.saturating_mul(2)).max(1);
-    let inner_h = canvas.1.saturating_sub(margin_px.saturating_mul(2)).max(1);
-
+    let root = Layout::inner_rect(canvas, margin_px);
     let weights = photo_weights(count, rng);
-    let mut slots = split_bsp(
-        margin_px, margin_px, inner_w, inner_h, &weights, gutter_px, rng,
-    );
 
-    // The splitter returns one slot per weight, but clamp defensively: painting code indexes
-    // `assignment` with slot indices, so the vectors must agree in length.
-    slots.truncate(count);
-    while slots.len() < count {
-        slots.push(Slot {
-            x: margin_px,
-            y: margin_px,
-            w: inner_w,
-            h: inner_h,
-        });
-    }
+    // Pre-fill with the whole page: every leaf overwrites its own entry, so a bug in the recursion
+    // degrades to overlapping cells rather than missing ones.
+    let mut slots = vec![root; count];
+    let mut next_slot = 0;
+    let tree = build_node(root, &weights, gutter_px, &mut next_slot, &mut slots, rng);
 
     let assignment = pair_by_aspect(&slots, aspects);
     Layout {
         slots,
         assignment,
         crop: vec![0; count],
+        tree: Some(tree),
     }
 }
 
@@ -252,7 +520,7 @@ pub fn build_layout(
 /// # What it does
 /// A quarter of the photos (at least one) are "heroes" with weights in `1.65..=2.15`; the rest
 /// get `0.85..=1.15`. Weights are shuffled so heroes are not always the first photos, then fed
-/// to [`split_bsp`] which gives heavier leaves proportionally more area.
+/// to [`build_node`] which gives heavier leaves proportionally more area.
 ///
 /// # How to use
 /// Internal helper for [`build_layout`]. Split out so the weighting rule is easy to tune.
@@ -300,15 +568,83 @@ fn pair_by_aspect(slots: &[Slot], photo_aspects: &[f32]) -> Vec<usize> {
     assignment
 }
 
+/// Divide `rect` along `axis` at `ratio`, leaving `gutter` pixels of gap between the two sides.
+///
+/// # What it does
+/// The single source of truth for how a split turns into two rectangles: `available` is the
+/// rectangle's length minus the gutter, `first` gets `round(available * ratio)` of it, `second`
+/// gets the rest. Used both when generating the layout and on every re-flow, so a dragged ratio
+/// reproduces exactly the geometry a freshly generated layout would have.
+///
+/// # How to use
+/// ```ignore
+/// let (left, right) = split_rect(page, Axis::Vertical, 0.5, 40);
+/// assert!(left.x + left.w < right.x); // the gutter is between them
+/// ```
+///
+/// # Output
+/// `(first, second)` in the same coordinate space as `rect`. Both are at least 1 px on each axis,
+/// and `second` never starts outside the parent.
+fn split_rect(rect: Slot, axis: Axis, ratio: f32, gutter: u32) -> (Slot, Slot) {
+    let ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
+    match axis {
+        Axis::Vertical => {
+            let available = rect.w.saturating_sub(gutter);
+            let first_w = ((available as f32) * ratio).round() as u32;
+            let second_w = available.saturating_sub(first_w);
+            // Keep the second origin inside the parent even for degenerate (tiny) rectangles.
+            let second_x = (rect.x + first_w + gutter.min(rect.w.saturating_sub(first_w)))
+                .min(rect.x + rect.w.saturating_sub(second_w.max(1)));
+            (
+                Slot {
+                    x: rect.x,
+                    y: rect.y,
+                    w: first_w.max(1),
+                    h: rect.h,
+                },
+                Slot {
+                    x: second_x,
+                    y: rect.y,
+                    w: second_w.max(1),
+                    h: rect.h,
+                },
+            )
+        }
+        Axis::Horizontal => {
+            let available = rect.h.saturating_sub(gutter);
+            let first_h = ((available as f32) * ratio).round() as u32;
+            let second_h = available.saturating_sub(first_h);
+            let second_y = (rect.y + first_h + gutter.min(rect.h.saturating_sub(first_h)))
+                .min(rect.y + rect.h.saturating_sub(second_h.max(1)));
+            (
+                Slot {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: first_h.max(1),
+                },
+                Slot {
+                    x: rect.x,
+                    y: second_y,
+                    w: rect.w,
+                    h: second_h.max(1),
+                },
+            )
+        }
+    }
+}
+
 /// Recursively cut a rectangle into `weights.len()` proportional, aspect-balanced cells.
 ///
 /// # What it does
 /// Binary space partitioning with three deliberate "anti-grid" touches:
-/// * the cut point is placed by cumulative weight, then clamped to `0.32..=0.68` so no cell
-///   becomes a sliver;
+/// * the cut point is placed by cumulative weight, then clamped to [`GENERATED_RATIO_RANGE`] so no
+///   cell becomes a sliver;
 /// * the cut runs perpendicular to the longer side, so cells stay roughly photo-shaped;
 /// * with four or more weights the recursion index is nudged by `-1/0/+1`, which breaks the
 ///   symmetry you get from a plain `mid = n / 2` split.
+///
+/// Every cut is returned as a [`Node`] so the layout can be re-flowed later.
 ///
 /// # How to use
 /// ```
@@ -321,24 +657,28 @@ fn pair_by_aspect(slots: &[Slot], photo_aspects: &[f32]) -> Vec<usize> {
 /// # Output
 /// Exactly one [`Slot`] per weight, laid out inside the input rectangle (the gutter is subtracted
 /// from the usable length before splitting, so gaps never push cells outside the page).
-pub fn split_bsp(
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+fn build_node(
+    rect: Slot,
     weights: &[f32],
     gutter: u32,
+    next_slot: &mut usize,
+    slots: &mut [Slot],
     rng: &mut StdRng,
-) -> Vec<Slot> {
+) -> Node {
     let count = weights.len();
     if count <= 1 {
         // Leaf: a single cell. `.max(1)` keeps degenerate input from producing 0-pixel photos.
-        return vec![Slot {
-            x,
-            y,
-            w: w.max(1),
-            h: h.max(1),
-        }];
+        let slot = *next_slot;
+        *next_slot += 1;
+        if let Some(entry) = slots.get_mut(slot) {
+            *entry = Slot {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w.max(1),
+                h: rect.h.max(1),
+            };
+        }
+        return Node::Leaf { slot };
     }
 
     // Where to cut the weight list: half, jittered by one when there are enough weights that the
@@ -349,43 +689,187 @@ pub fn split_bsp(
         mid = (mid as isize + jitter).clamp(1, (count - 1) as isize) as usize;
     }
 
-    let (left_weights, right_weights) = weights.split_at(mid);
-    let sum_left: f32 = left_weights.iter().sum();
+    let (first_weights, second_weights) = weights.split_at(mid);
+    let sum_first: f32 = first_weights.iter().sum();
     let sum_total: f32 = weights.iter().sum();
     // Clamp so a heavy hero can't squeeze its neighbour to nothing.
-    let ratio = (sum_left / sum_total.max(0.001)).clamp(0.32, 0.68);
+    let ratio = (sum_first / sum_total.max(0.001))
+        .clamp(*GENERATED_RATIO_RANGE.start(), *GENERATED_RATIO_RANGE.end());
 
     // Prefer splitting the long side: wide rectangles are cut vertically, tall ones horizontally,
     // and squares get a coin flip.
-    let aspect = w as f32 / h.max(1) as f32;
-    let split_vertical = if aspect > 1.15 {
-        true
+    let aspect = rect.w as f32 / rect.h.max(1) as f32;
+    let axis = if aspect > 1.15 {
+        Axis::Vertical
     } else if aspect < 1.0 / 1.15 {
-        false
+        Axis::Horizontal
+    } else if rng.random_bool(0.5) {
+        Axis::Vertical
     } else {
-        rng.random_bool(0.5)
+        Axis::Horizontal
     };
 
-    if split_vertical {
-        let available = w.saturating_sub(gutter);
-        let w1 = ((available as f32) * ratio).round() as u32;
-        let w2 = available.saturating_sub(w1);
-        let mut slots = split_bsp(x, y, w1, h, left_weights, gutter, rng);
-        // `gutter.min(..)` keeps the second origin inside the page, and the extra `min` keeps a
-        // 1-px leaf from spilling past the parent when the gutter ate the whole width.
-        let second_x =
-            (x + w1 + gutter.min(w.saturating_sub(w1))).min(x + w.saturating_sub(w2.max(1)));
-        slots.extend(split_bsp(second_x, y, w2, h, right_weights, gutter, rng));
-        slots
-    } else {
-        let available = h.saturating_sub(gutter);
-        let h1 = ((available as f32) * ratio).round() as u32;
-        let h2 = available.saturating_sub(h1);
-        let mut slots = split_bsp(x, y, w, h1, left_weights, gutter, rng);
-        let second_y =
-            (y + h1 + gutter.min(h.saturating_sub(h1))).min(y + h.saturating_sub(h2.max(1)));
-        slots.extend(split_bsp(x, second_y, w, h2, right_weights, gutter, rng));
-        slots
+    let (first_rect, second_rect) = split_rect(rect, axis, ratio, gutter);
+    let first = Box::new(build_node(
+        first_rect,
+        first_weights,
+        gutter,
+        next_slot,
+        slots,
+        rng,
+    ));
+    let second = Box::new(build_node(
+        second_rect,
+        second_weights,
+        gutter,
+        next_slot,
+        slots,
+        rng,
+    ));
+
+    Node::Split(Split {
+        axis,
+        ratio,
+        first,
+        second,
+    })
+}
+
+/// Compatibility wrapper that returns just the slots of a fresh tree.
+///
+/// # What it does
+/// Builds a one-off layout and throws the tree away. Kept because it is the easiest way to talk
+/// about "partition this rectangle into n cells" in tests and examples.
+///
+/// # How to use
+/// `split_bsp(0, 0, 1000, 1000, &[1.0; 4], 10, &mut rng)` → four slots inside a 1000×1000 box.
+///
+/// # Output
+/// One slot per weight; empty when `weights` is empty.
+// The GUI and the headless exporter both go through `build_layout`, which needs the tree, so the
+// wrapper is only reachable from tests and the example above.
+#[allow(dead_code)]
+pub fn split_bsp(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    weights: &[f32],
+    gutter: u32,
+    rng: &mut StdRng,
+) -> Vec<Slot> {
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    let rect = Slot { x, y, w, h };
+    let mut slots = vec![rect; weights.len()];
+    let mut next_slot = 0;
+    let _tree = build_node(rect, weights, gutter, &mut next_slot, &mut slots, rng);
+    slots
+}
+
+/// Overwrite `slots` from a retained tree.
+///
+/// # What it does
+/// Mirror image of [`build_node`]: same recursion, same [`split_rect`] maths, but driven by the
+/// stored ratios instead of random draws. Because both use `split_rect`, re-flowing a layout never
+/// drifts from what the generator would have produced.
+///
+/// # Output
+/// Writes one rectangle per leaf; leaves outside `slots` are ignored (defensive).
+fn flatten_node(node: &Node, rect: Slot, gutter: u32, slots: &mut [Slot]) {
+    match node {
+        Node::Leaf { slot } => {
+            if let Some(entry) = slots.get_mut(*slot) {
+                *entry = Slot {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w.max(1),
+                    h: rect.h.max(1),
+                };
+            }
+        }
+        Node::Split(split) => {
+            let (first, second) = split_rect(rect, split.axis, split.ratio, gutter);
+            flatten_node(&split.first, first, gutter, slots);
+            flatten_node(&split.second, second, gutter, slots);
+        }
+    }
+}
+
+/// Collect the gutter strip of every split, depth-first.
+///
+/// # What it does
+/// For each split: computes the two child rectangles, then reports the *gap* between them as the
+/// strip. That strip is exactly the white band the user sees, which makes it the natural hover
+/// target and the thing to paint grey.
+///
+/// # Output
+/// Appends to `out`, recursively, with `path` describing how to reach each split.
+fn collect_dividers(
+    node: &Node,
+    rect: Slot,
+    gutter: u32,
+    path: &mut Vec<bool>,
+    out: &mut Vec<Divider>,
+) {
+    let Node::Split(split) = node else {
+        return;
+    };
+    let (first, second) = split_rect(rect, split.axis, split.ratio, gutter);
+
+    let strip = match split.axis {
+        Axis::Vertical => Slot {
+            x: first.x + first.w,
+            y: rect.y,
+            w: second.x.saturating_sub(first.x + first.w),
+            h: rect.h,
+        },
+        Axis::Horizontal => Slot {
+            x: rect.x,
+            y: first.y + first.h,
+            w: rect.w,
+            h: second.y.saturating_sub(first.y + first.h),
+        },
+    };
+
+    out.push(Divider {
+        path: path.clone(),
+        axis: split.axis,
+        strip,
+        area: rect,
+        ratio: split.ratio,
+    });
+
+    path.push(false);
+    collect_dividers(&split.first, first, gutter, path, out);
+    path.pop();
+    path.push(true);
+    collect_dividers(&split.second, second, gutter, path, out);
+    path.pop();
+}
+
+/// Follow `path` to a split, mutably.
+fn split_at_path_mut<'a>(node: &'a mut Node, path: &[bool]) -> Option<&'a mut Split> {
+    match node {
+        Node::Leaf { .. } => None,
+        Node::Split(split) => match path.split_first() {
+            None => Some(split),
+            Some((true, rest)) => split_at_path_mut(&mut split.second, rest),
+            Some((false, rest)) => split_at_path_mut(&mut split.first, rest),
+        },
+    }
+}
+
+/// Follow `path` to a split, immutably.
+fn split_at_path<'a>(node: &'a Node, path: &[bool]) -> Option<&'a Split> {
+    match node {
+        Node::Leaf { .. } => None,
+        Node::Split(split) => match path.split_first() {
+            None => Some(split),
+            Some((true, rest)) => split_at_path(&split.second, rest),
+            Some((false, rest)) => split_at_path(&split.first, rest),
+        },
     }
 }
 
@@ -393,10 +877,23 @@ pub fn split_bsp(
 mod tests {
     use super::*;
 
+    /// The partition helper must return one slot per weight, inside the input rectangle.
+    #[test]
+    fn split_bsp_returns_one_slot_per_weight() {
+        let (mut rng, _) = make_rng(Some(42));
+        let slots = split_bsp(0, 0, 1000, 1000, &[1.0, 1.0, 1.0, 1.0], 10, &mut rng);
+        assert_eq!(slots.len(), 4);
+        for slot in &slots {
+            assert!(slot.w >= 1 && slot.h >= 1);
+            assert!(slot.x + slot.w <= 1000 && slot.y + slot.h <= 1000);
+        }
+        assert!(split_bsp(0, 0, 10, 10, &[], 0, &mut rng).is_empty());
+    }
+
     /// Every slot must stay inside the page and never collapse to zero pixels.
     #[test]
     fn slots_stay_inside_the_page_and_are_non_degenerate() {
-        let canvas = Orientation::Portrait.canvas_px(300);
+        let canvas = PageSize::a4_portrait().canvas_px(300);
         for count in 1..=16 {
             let aspects = vec![1.0; count];
             let (mut rng, _) = make_rng(Some(count as u64));
@@ -415,7 +912,7 @@ mod tests {
     #[test]
     fn layout_is_deterministic_and_assigns_each_photo_once() {
         let aspects = [0.75_f32, 1.5, 0.66, 1.0, 1.33, 0.5];
-        let canvas = Orientation::Landscape.canvas_px(300);
+        let canvas = PageSize::new(PageFormat::UsLetter, Orientation::Landscape).canvas_px(300);
         let (mut rng_a, _) = make_rng(Some(7));
         let (mut rng_b, _) = make_rng(Some(7));
         let a = build_layout(&aspects, canvas, 118, 47, &mut rng_a);
@@ -427,17 +924,177 @@ mod tests {
         assert_eq!(seen, (0..aspects.len()).collect::<Vec<_>>());
     }
 
+    /// Every format/orientation must give the expected pixel size at 300 PPI, and portrait and
+    /// landscape must be exact mirror images of each other.
+    #[test]
+    fn canvas_size_per_format_and_orientation() {
+        let expected = [
+            (PageFormat::A4, (2480, 3508)),
+            (PageFormat::UsLetter, (2550, 3300)),
+            (PageFormat::Wide16x9, (1973, 3508)),
+            (PageFormat::Square, (2480, 2480)),
+        ];
+        for (format, portrait) in expected {
+            let portrait_size = PageSize::new(format, Orientation::Portrait);
+            let landscape_size = PageSize::new(format, Orientation::Landscape);
+            assert_eq!(portrait_size.canvas_px(300), portrait, "{format:?} portrait");
+            assert_eq!(
+                landscape_size.canvas_px(300),
+                (portrait.1, portrait.0),
+                "{format:?} landscape"
+            );
+            // The long edge is the tall one when portrait, and the wide one when landscape.
+            assert_eq!(format.portrait_mm().1, format.portrait_mm().1.max(format.portrait_mm().0));
+        }
+    }
+
     /// The page size must scale linearly with the chosen resolution.
     #[test]
     fn canvas_size_scales_with_dpi() {
-        let at_300 = Orientation::Portrait.canvas_px(300);
-        let at_600 = Orientation::Portrait.canvas_px(600);
-        let at_150 = Orientation::Portrait.canvas_px(150);
+        let at_300 = PageSize::a4_portrait().canvas_px(300);
+        let at_600 = PageSize::a4_portrait().canvas_px(600);
+        let at_150 = PageSize::a4_portrait().canvas_px(150);
         assert_eq!(at_300, (2480, 3508));
         assert_eq!(at_600, (4961, 7016));
         assert_eq!(at_150, (1240, 1754));
-        // Landscape simply swaps the axes.
-        assert_eq!(Orientation::Landscape.canvas_px(300), (at_300.1, at_300.0));
+    }
+
+    /// Labels and slugs must stay in sync, because the CLI and the log lines rely on both.
+    #[test]
+    fn format_labels_and_slugs_are_stable() {
+        assert_eq!(PageFormat::ALL.len(), 4);
+        assert_eq!(PageFormat::UsLetter.label(), "US Letter");
+        assert_eq!(PageFormat::UsLetter.slug(), "letter");
+        assert_eq!(
+            PageSize::new(PageFormat::Wide16x9, Orientation::Landscape).label(),
+            "16:9 Landscape"
+        );
+        // The shorter side is the margin limit, whichever way the sheet is turned.
+        let page = PageSize::new(PageFormat::UsLetter, Orientation::Landscape);
+        assert!((page.short_side_mm() - 215.9).abs() < 1e-3);
+    }
+
+    /// A layout of n cells must expose exactly n-1 draggable dividers.
+    #[test]
+    fn there_is_one_divider_per_split() {
+        for count in 2..=10 {
+            let aspects = vec![1.2_f32; count];
+            let (mut rng, _) = make_rng(Some(11));
+            let layout = build_layout(
+                &aspects,
+                PageSize::a4_portrait().canvas_px(300),
+                118,
+                47,
+                &mut rng,
+            );
+            let dividers = layout.dividers(PageSize::a4_portrait().canvas_px(300), 118, 47);
+            assert_eq!(dividers.len(), count - 1, "count = {count}");
+
+            // Each strip must be a real band: non-empty along its axis and between the two sides.
+            for divider in &dividers {
+                match divider.axis {
+                    Axis::Vertical => {
+                        assert!(divider.strip.w >= 1);
+                        assert!(divider.strip.w <= 47);
+                        assert!(divider.strip.h > 0);
+                    }
+                    Axis::Horizontal => {
+                        assert!(divider.strip.h >= 1);
+                        assert!(divider.strip.h <= 47);
+                        assert!(divider.strip.w > 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dragging a divider must resize the two sides and keep the page perfectly tiled.
+    #[test]
+    fn reflow_after_drag_keeps_the_page_tiled() {
+        let canvas = PageSize::a4_portrait().canvas_px(300);
+        let aspects = vec![1.0_f32; 6];
+        let (mut rng, _) = make_rng(Some(3));
+        let mut layout = build_layout(&aspects, canvas, 118, 47, &mut rng);
+        let dividers = layout.dividers(canvas, 118, 47);
+        let root = dividers.first().unwrap().clone();
+        assert!(root.path.is_empty(), "the first divider is the root split");
+
+        for target in [0.25_f32, 0.5, 0.75] {
+            layout.set_divider_ratio(&root.path, target);
+            layout.reflow(canvas, 118, 47);
+
+            // Everything stays inside the printable area...
+            for slot in &layout.slots {
+                assert!(slot.x >= 118 && slot.y >= 118);
+                assert!(slot.x + slot.w <= canvas.0 - 118);
+                assert!(slot.y + slot.h <= canvas.1 - 118);
+                assert!(slot.w >= 1 && slot.h >= 1);
+            }
+            // ...and no two cells overlap.
+            for (index, slot) in layout.slots.iter().enumerate() {
+                for other in &layout.slots[index + 1..] {
+                    assert!(!slot.overlaps(other), "{slot:?} overlaps {other:?}");
+                }
+            }
+            // The applied ratio really moved.
+            let applied = layout.divider_ratio(&root.path).unwrap();
+            assert!((applied - target).abs() < 1e-6);
+        }
+    }
+
+    /// A drag must never be able to crush one side of a split.
+    #[test]
+    fn divider_ratio_is_clamped() {
+        let canvas = PageSize::a4_portrait().canvas_px(300);
+        let (mut rng, _) = make_rng(Some(5));
+        let mut layout = build_layout(&[1.0_f32; 4], canvas, 118, 47, &mut rng);
+        let root = layout.dividers(canvas, 118, 47).remove(0);
+
+        let applied = layout.set_divider_ratio(&root.path, -3.0);
+        assert!((applied - MIN_RATIO).abs() < 1e-6);
+
+        let applied = layout.set_divider_ratio(&root.path, 9.0);
+        assert!((applied - MAX_RATIO).abs() < 1e-6);
+
+        // The same clamps apply to the geometry, not just the stored ratio.
+        layout.reflow(canvas, 118, 47);
+        let inner = Layout::inner_rect(canvas, 118);
+        let available = (inner.w - 47) as f32;
+        let widest = layout.slots.iter().map(|slot| slot.w).max().unwrap();
+        assert!(widest as f32 <= available * MAX_RATIO + 2.0);
+    }
+
+    /// Moving a divider must not change which photo sits in which cell.
+    #[test]
+    fn reflow_preserves_photo_assignment() {
+        let canvas = PageSize::a4_portrait().canvas_px(300);
+        let aspects = [0.7_f32, 1.4, 1.0, 0.8, 1.6];
+        let (mut rng, _) = make_rng(Some(21));
+        let mut layout = build_layout(&aspects, canvas, 118, 47, &mut rng);
+        let assignment_before = layout.assignment.clone();
+        let crop_before = layout.crop.clone();
+
+        let divider = layout.dividers(canvas, 118, 47).remove(0);
+        layout.set_divider_ratio(&divider.path, 0.3);
+        layout.reflow(canvas, 118, 47);
+
+        assert_eq!(layout.assignment, assignment_before);
+        assert_eq!(layout.crop, crop_before);
+    }
+
+    /// An invalid divider path must be ignored instead of panicking.
+    #[test]
+    fn unknown_divider_paths_are_ignored() {
+        let canvas = PageSize::a4_portrait().canvas_px(300);
+        let (mut rng, _) = make_rng(Some(2));
+        let mut layout = build_layout(&[1.0_f32; 3], canvas, 118, 47, &mut rng);
+        let before = layout.slots.clone();
+
+        let applied = layout.set_divider_ratio(&[true, true, true, true], 0.5);
+        assert!((applied - 0.5).abs() < 1e-6);
+        layout.reflow(canvas, 118, 47);
+        assert_eq!(layout.slots, before);
+        assert!(layout.divider_ratio(&[true, true, true, true]).is_none());
     }
 
     /// Swapping is a no-op for identical or out-of-range indices and never panics.
@@ -455,6 +1112,7 @@ mod tests {
             ],
             assignment: vec![0, 1, 2],
             crop: vec![0, 0, 0],
+            tree: None,
         };
         layout.swap(0, 0);
         layout.swap(9, 1);
@@ -475,6 +1133,7 @@ mod tests {
             }],
             assignment: vec![0],
             crop: vec![0],
+            tree: None,
         };
         for expected in [1, 2, 3, 4, 0] {
             layout.cycle_crop(0, 5);

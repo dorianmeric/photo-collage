@@ -32,6 +32,9 @@ print resolution — A4 at 300 PPI by default.
 - **Swap by drag-and-drop or click** — drag a photo onto another one to see the swap previewed
   live under the cursor and applied on release; or click two photos in turn. Dropping on empty
   space cancels cleanly.
+- **Resize the borders** — hover a border between two photos and it fills in grey with a resize
+  cursor; drag it and the rest of the grid re-flows live (the two sides grow/shrink, everything
+  still tiles, no cell can be crushed below 8%), then it locks in on release. Escape cancels.
 - **Choose the export quality** — the PPI control in the toolbar (or `--dpi` on the command line)
   takes any value from 72 to 1200. 300 PPI is the default and gives a true print-quality A4;
   150 makes small files, 600–1200 is for large-format printing. The pixel size of the page is
@@ -75,11 +78,15 @@ photo-collage-script photos/*.jpg
    empty space cancels.
 3. Prefer clicking? Click one photo, then another; click the same one again to clear.
 4. **Right-click** any photo to cycle its crop anchor.
-5. **New Layout** rerolls the grid shape, **Shuffle** keeps the shape but moves the photos, and
+5. **Resize a border** — hover the gap between two photos: it turns grey and the cursor becomes a
+   resize arrow. Drag it to move that border; the photos on both sides and the rest of the grid
+   re-flow while you hold the button, and the new geometry is locked in when you release.
+   Escape (or losing focus) puts the border back.
+6. **New Layout** rerolls the grid shape, **Shuffle** keeps the shape but moves the photos, and
    changing A4 orientation / Margin / Gap / PPI rerolls the grid.
-6. **PPI** sets the export resolution: drag it, or click and type any value from 72 to 1200. The
+7. **PPI** sets the export resolution: drag it, or click and type any value from 72 to 1200. The
    muted label beside it (`2480×3508 px` at the default 300) shows the page size you will get.
-7. **Export A4** writes to the preset path (from `--output`); **Save as…** picks a new one.
+8. **Export A4** writes to the preset path (from `--output`); **Save as…** picks a new one.
    **Show Log** reveals the activity log with the reason for anything that failed.
 
 The toolbar also shows the seed of the layout on screen, so a grid you like can be reproduced with
@@ -160,18 +167,21 @@ src/logging.rs  leveled logger mirrored into an in-app log ring buffer
 src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ```
 
-1. `grid::split_bsp` recursively cuts the printable area, alternating direction by aspect and
-   jittering the cut point for 4+ photos.
+1. `grid::build_node` recursively cuts the printable area, alternating direction by aspect and
+   jittering the cut point for 4+ photos, and keeps every cut as a `Node` tree.
 2. Slots and photos are sorted by aspect ratio and zipped, producing `assignment[slot] = photo`.
-3. The preview draws textures through UV bounds from `render::compute_crop_uv` — the same maths
+3. Each cut is a draggable `Divider`: hovering its gutter strip fills it grey, and dragging writes a
+   new `ratio` into that split and calls `Layout::reflow`, which re-derives every rectangle from the
+   tree (only the subtrees below the dragged split change, and the page stays tiled).
+4. The preview draws textures through UV bounds from `render::compute_crop_uv` — the same maths
    the exporter uses, which is why what you see is what you get.
-4. Export re-reads each source file, renders tiles in parallel, composites them onto a white page
+5. Export re-reads each source file, renders tiles in parallel, composites them onto a white page
    and writes JPEG (quality 95, density tagged) or PNG.
 
 ## Development
 
 ```bash
-cargo test        # 25 unit tests: geometry, cropping, CLI validation, logging, compositing, saving
+cargo test        # 33 unit tests: geometry, divider dragging, cropping, CLI validation, logging, compositing, saving
 cargo clippy      # clean
 cargo fmt
 ```
@@ -184,7 +194,11 @@ single `Layout::swap` call.
 
 - Cropping is centre-anchored (or one of five fixed anchors); there is no per-photo zoom.
 - Changing paper settings (orientation, margin, gap, PPI) or rerolling the grid discards manual
-  swaps.
+  swaps *and* manual border resizes.
+- A dragged border can shrink a side to 8% of its split but no further, so a grid can't be
+  collapsed into slivers.
+- Resizing overrides the automatic photo/slot aspect matching: cells keep their photo, so a border
+  that makes a cell tall can leave a landscape photo in it (it is cropped, never stretched).
 - The layout is tuned for 6–12 photos; anything outside that range prints a warning (13+ already
   looks cramped, and very large sets produce thin slivers).
 - Export disables the export button (not the window) while it runs. The page is encoded next to

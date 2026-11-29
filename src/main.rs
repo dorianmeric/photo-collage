@@ -178,6 +178,18 @@ fn run_headless(config: &Config) -> ExitCode {
             layout.crop.get(index).copied().unwrap_or(0)
         );
     }
+    for divider in layout.dividers((canvas_w, canvas_h), config.margin_px(), config.gutter_px()) {
+        trace!(
+            "divider {:?} {:?}: strip x={} y={} w={} h={} ratio={:.3}",
+            divider.path,
+            divider.axis,
+            divider.strip.x,
+            divider.strip.y,
+            divider.strip.w,
+            divider.strip.h,
+            divider.ratio
+        );
+    }
 
     // 3. Render in parallel, logging every few cells so a long run looks alive.
     let started = std::time::Instant::now();
