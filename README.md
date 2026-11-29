@@ -146,6 +146,7 @@ Options:
       --dpi <DPI>              Print resolution, 72-1200        [default: 300]
   -s, --seed <N>               Seed for the randomised layout
   -v, --verbose...             Print what the app is doing (repeat for more detail)
+      --debug                  Attach to the launching console and log at debug level
   -q, --quiet                  Only print this tool's errors
   -h, --help                   Full help with examples
 ```
@@ -180,6 +181,27 @@ Exit codes: `0` success, `1` render/save failure, `2` bad command line.
 
 Typical failures are explained rather than just reported, e.g. an unreadable file yields
 `skipping <file>: cannot decode pixels (…)` and the hint that RAW files are not supported.
+
+## Terminal behaviour
+
+On Windows the app is built as a **windowless** binary: it never opens a terminal window, so
+launching it from Explorer (or the Start menu) shows only the collage window — and no terminal can be
+closed to take the GUI down with it.
+
+A windowless process starts without stdout/stderr, so the modes that print — `--debug`, `--export`,
+`--help`, `--version` — attach to the console you started them **from**:
+
+```bash
+# logs appear in this terminal (debug level thanks to --debug)
+photo-collage --debug --export -o collage.jpg photos/*.jpg
+
+# started from Explorer: the same command runs, its output simply goes nowhere
+```
+
+Redirection and pipes are always respected (`> log.txt`, `| Tee-Object`, `2>&1`). The app never
+creates a console, so there is nothing to see when no console exists. Because Windows treats a
+windowless binary as a GUI app, PowerShell returns before it finishes; for scripted exports use
+`Start-Process -Wait` (or `cmd /c`, which waits).
 
 ## Page formats
 

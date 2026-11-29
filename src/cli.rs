@@ -183,6 +183,15 @@ pub struct Args {
     #[arg(short, long, action = clap::ArgAction::Count)]
     pub verbose: u8,
 
+    /// Attach to the console and log at debug level.
+    ///
+    /// The app is built as a windowless binary and never opens a terminal of its own. With this
+    /// flag it attaches to the console it was started from (so run it from cmd/PowerShell, or with
+    /// output redirected) and logs at debug level. Started from Explorer there is no console to
+    /// attach to and the output goes nowhere.
+    #[arg(long)]
+    pub debug: bool,
+
     /// Only print errors to stderr.
     #[arg(short, long, conflicts_with = "verbose")]
     pub quiet: bool,

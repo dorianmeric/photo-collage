@@ -1,4 +1,4 @@
-//! `photo-collage` — turn a handful of photos into a print-ready A4 collage.
+//! `photo-collage` — turn a handful of photos into a print-ready collage.
 //!
 //! The crate is deliberately split so the same pipeline can be driven two ways:
 //!
@@ -8,13 +8,20 @@
 //! | [`grid`] | page geometry: slot rectangles, photo/slot matching, seeds |
 //! | [`render`] | decode, crop, Lanczos3 resample, composite, write JPEG/PNG |
 //! | [`logging`] | leveled stderr output mirrored into an in-app log buffer |
+//! | [`console`] | Windows: windowless launch, plus console attach for CLI modes |
 //! | [`app`] | the interactive eframe/egui front-end (drag-and-drop, preview, export) |
 //!
 //! [`run_headless`] is the non-GUI path used by `--export`; it reuses [`grid`] and [`render`]
 //! verbatim, so a scripted run and a hand-arranged run produce identical pixels for the same seed.
 
+// Launch as a windowless app on Windows: double-clicking the binary must not open a terminal, and
+// closing a terminal must not kill the GUI. CLI modes get a console back via [`console::attach`].
+// (Left as a console app while testing, so `cargo test` output stays visible.)
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod app;
 mod cli;
+mod console;
 mod grid;
 mod logging;
 mod render;
@@ -48,11 +55,15 @@ use crate::logging::LogStore;
 /// [`ExitCode::SUCCESS`] on success, [`ExitCode::FAILURE`] when rendering/saving failed, and `2`
 /// when the command line itself was wrong (the same convention `clap` uses).
 fn main() -> ExitCode {
+    // The console has to be sorted out before clap runs, because `--help` and `--version` print to
+    // the terminal. Only the modes that talk to one ask for it; a plain GUI launch stays windowless.
+    prepare_console();
+
     let args = Args::parse();
 
     // The logger must exist before validation: `Config::try_from_args` can log (e.g. "no --output
     // given, writing …"), and the GUI needs the buffer it returns.
-    let logs = logging::init(args.verbose, args.quiet);
+    let logs = logging::init(args.verbose, args.quiet, args.debug);
     info!(
         "photo-collage {} ({} {} at {} PPI)",
         env!("CARGO_PKG_VERSION"),
@@ -78,6 +89,29 @@ fn main() -> ExitCode {
     } else {
         run_gui(config, logs)
     }
+}
+
+/// Attach a console for the modes that print.
+///
+/// # What it does
+/// Reads the raw arguments (before clap, so `--help` and `--version` can print) and decides whether
+/// this invocation wants to print: `--debug`, `--export`, `--help` and `--version` do. When it does,
+/// the app attaches to the terminal it was started from — a console is never created, so running the
+/// GUI without one of those flags stays completely windowless. Explicit redirection wins either way.
+///
+/// # How to use
+/// Called at the very top of [`main`], before any parsing or logging.
+///
+/// # Output
+/// On Windows, may attach to the parent console and rebind stdout/stderr; a no-op elsewhere.
+fn prepare_console() {
+    let console_worthy = std::env::args_os().any(|argument| {
+        matches!(
+            argument.to_string_lossy().as_ref(),
+            "--debug" | "--export" | "-h" | "--help" | "-V" | "--version"
+        )
+    });
+    console::attach(console_worthy);
 }
 
 /// Render and save without opening a window.

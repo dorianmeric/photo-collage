@@ -156,21 +156,21 @@ impl Log for MirrorLogger {
 /// Install the logger and return the store the GUI will read from.
 ///
 /// # What it does
-/// Maps `-q`/`-v` to a [`LevelFilter`], installs the [`MirrorLogger`], and returns the shared
-/// buffer. Call it once per process: the first call installs the logger, and a later call returns a
-/// fresh store that the already-installed logger will not write to.
+/// Maps `-q`/`-v`/`--debug` to a [`LevelFilter`], installs the [`MirrorLogger`], and returns the
+/// shared buffer. Call it once per process: the first call installs the logger, and a later call
+/// returns a fresh store that the already-installed logger will not write to.
 ///
 /// # How to use
 /// ```ignore
-/// let logs = logging::init(args.verbose, args.quiet);
+/// let logs = logging::init(args.verbose, args.quiet, args.debug);
 /// log::info!("started"); // now also visible in the GUI log panel
 /// ```
 ///
 /// # Output
 /// `Arc<LogStore>` shared by the logger, the GUI and (unchanged) the headless exporter.
-pub fn init(verbose: u8, quiet: bool) -> Arc<LogStore> {
+pub fn init(verbose: u8, quiet: bool, debug: bool) -> Arc<LogStore> {
     let store = Arc::new(LogStore::default());
-    let crate_filter = filter_from_flags(verbose, quiet);
+    let crate_filter = filter_from_flags(verbose, quiet, debug);
 
     let logger = MirrorLogger {
         store: store.clone(),
@@ -188,23 +188,30 @@ pub fn init(verbose: u8, quiet: bool) -> Arc<LogStore> {
     store
 }
 
-/// Translate the CLI verbosity flags into a maximum level.
+/// Map the CLI verbosity flags to a maximum level.
 ///
 /// # How to use
-/// `filter_from_flags(0, false)` → `Warn` (default: quiet but still warns), `(1, false)` → `Info`,
-/// `(2, false)` → `Debug`, `(3, false)` → `Trace`, `(_, true)` → `Error`.
+/// `filter_from_flags(0, false, false)` → `Warn` (default: quiet but still warns),
+/// `(1, false, false)` → `Info`, `(2, false, false)` → `Debug`, `(3, false, false)` → `Trace`,
+/// `(_, false, true)` → at least `Debug` (that is what `--debug` means), `(_, true, _)` → `Error`.
 ///
 /// # Output
 /// The [`LevelFilter`] for this crate's own messages.
-pub fn filter_from_flags(verbose: u8, quiet: bool) -> LevelFilter {
+pub fn filter_from_flags(verbose: u8, quiet: bool, debug: bool) -> LevelFilter {
     if quiet {
         return LevelFilter::Error;
     }
-    match verbose {
+    let filter = match verbose {
         0 => LevelFilter::Warn,
         1 => LevelFilter::Info,
         2 => LevelFilter::Debug,
         _ => LevelFilter::Trace,
+    };
+    // `--debug` promises the console shows debugging detail, so it lifts the level to at least Debug.
+    if debug {
+        filter.max(LevelFilter::Debug)
+    } else {
+        filter
     }
 }
 
@@ -282,14 +289,20 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
 
-    /// `-v` must be monotonically chattier and `-q` must win.
+    /// `-v` must be monotonically chattier, `--debug` must promise debug detail, and `-q` wins.
     #[test]
     fn verbosity_flags_map_to_levels() {
-        assert_eq!(filter_from_flags(0, false), LevelFilter::Warn);
-        assert_eq!(filter_from_flags(1, false), LevelFilter::Info);
-        assert_eq!(filter_from_flags(2, false), LevelFilter::Debug);
-        assert_eq!(filter_from_flags(9, false), LevelFilter::Trace);
-        assert_eq!(filter_from_flags(3, true), LevelFilter::Error);
+        assert_eq!(filter_from_flags(0, false, false), LevelFilter::Warn);
+        assert_eq!(filter_from_flags(1, false, false), LevelFilter::Info);
+        assert_eq!(filter_from_flags(2, false, false), LevelFilter::Debug);
+        assert_eq!(filter_from_flags(9, false, false), LevelFilter::Trace);
+        assert_eq!(filter_from_flags(3, true, false), LevelFilter::Error);
+
+        // `--debug` lifts the level to Debug even without -v, and never lowers a higher one.
+        assert_eq!(filter_from_flags(0, false, true), LevelFilter::Debug);
+        assert_eq!(filter_from_flags(1, false, true), LevelFilter::Debug);
+        assert_eq!(filter_from_flags(3, false, true), LevelFilter::Trace);
+        assert_eq!(filter_from_flags(0, true, true), LevelFilter::Error);
     }
 
     /// The buffer must stay bounded and report entries in chronological order.
