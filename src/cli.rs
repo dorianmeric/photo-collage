@@ -82,20 +82,20 @@ impl From<BorderArg> for PageBorder {
 const EXAMPLES: &str = "\
 Examples:
   # Open the editor with a folder of holiday photos (any shell glob works)
-  photo-collage-script ~/Pictures/rome/*.jpg
+  photo-collage ~/Pictures/rome/*.jpg
 
   # Render straight to a file without opening a window -v prints what happens
-  photo-collage-script -v --export -o rome-collage.jpg ~/Pictures/rome/*.jpg
+  photo-collage -v --export -o rome-collage.jpg ~/Pictures/rome/*.jpg
 
   # Reproduce a layout you liked, on a different page
-  photo-collage-script --seed 4212 --format letter -O landscape --margin-mm 6 ~/Pictures/rome/*.jpg
+  photo-collage --seed 4212 --format letter -O landscape --margin-mm 6 ~/Pictures/rome/*.jpg
 
   # Square post, or a 16:9 screen background: same engine
-  photo-collage-script --seed 4212 --format square ~/Pictures/rome/*.jpg
-  photo-collage-script --seed 4212 --format 16x9 -O landscape ~/Pictures/rome/*.jpg
+  photo-collage --seed 4212 --format square ~/Pictures/rome/*.jpg
+  photo-collage --seed 4212 --format 16x9 -O landscape ~/Pictures/rome/*.jpg
 
   # Same grid, but rendered at high resolution for a large print
-  photo-collage-script -v --export --dpi 600 -o big.png ~/Pictures/rome/*.jpg
+  photo-collage -v --export --dpi 600 -o big.png ~/Pictures/rome/*.jpg
 
 Tips:
   * The layout is random; -v prints the seed so you can reproduce it with --seed.
@@ -113,15 +113,17 @@ Tips:
 /// ```
 #[derive(Debug, Parser)]
 #[command(
-    name = "photo-collage-script",
+    name = "photo-collage",
     version,
-    about = "Turn a handful of photos into a print-ready A4 collage",
-    long_about = "Turn a handful of photos into a print-ready A4 collage.\n\n\
+    about = "Turn a handful of photos into a print-ready collage",
+    long_about = "Turn a handful of photos into a print-ready collage.\n\n\
                   Photos are cut into a randomised, deliberately lopsided grid (a quarter of them \
                   get the bigger cells), cropped rather than stretched, and rendered at true print \
-                  resolution. Run without --export to arrange the layout interactively: drag one \
-                  photo onto another to swap them, right-click to change which part of a photo is \
-                  kept.",
+                  resolution onto A4, US Letter, 16:9 or square pages — portrait or landscape, with \
+                  white or black borders.\n\n\
+                  Run without --export to arrange the layout in a window: drop photos or folders onto \
+                  it, hover a photo for its swap / zoom / move buttons, drag a border to resize, and \
+                  press Delete to drop a photo. Export… asks where to write.",
     after_help = EXAMPLES,
     next_line_help = false
 )]
@@ -267,7 +269,7 @@ impl Config {
         if args.export {
             if args.photos.is_empty() {
                 return Err(CliError::new("--export needs photos to work with")
-                    .with_hint("for example: photo-collage-script --export -o collage.jpg *.jpg"));
+                    .with_hint("for example: photo-collage --export -o collage.jpg *.jpg"));
             }
             if output.is_none() {
                 let name = format!("collage-{}.jpg", logging::utc_compact_timestamp());
@@ -422,7 +424,7 @@ impl CliError {
         for hint in &self.hints {
             eprintln!("  hint: {hint}");
         }
-        eprintln!("  hint: run `photo-collage-script --help` for usage");
+        eprintln!("  hint: run `photo-collage --help` for usage");
     }
 }
 

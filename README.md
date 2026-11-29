@@ -1,4 +1,4 @@
-# photo-collage-script
+# PhotoCollage
 
 Turn a handful of photos into a print-ready collage — interactively in a window, or straight
 from the command line.
@@ -85,7 +85,7 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 
 ```bash
 cargo build --release
-# binary: target/release/photo-collage-script
+# binary: target/release/photo-collage
 ```
 
 `--release` is strongly recommended: debug builds resize export tiles with unoptimized image code
@@ -94,7 +94,7 @@ and are several times slower.
 ## Usage — interactive
 
 ```bash
-photo-collage-script photos/*.jpg
+photo-collage photos/*.jpg
 ```
 
 1. **Select Photos** — pick 6–12 images (jpg, jpeg, png, webp, tif, tiff); a grid appears
@@ -131,7 +131,7 @@ The toolbar also shows the seed of the layout on screen, so a grid you like can 
 ## Usage — command line
 
 ```
-Usage: photo-collage-script [OPTIONS] [PHOTOS]...
+Usage: photo-collage [OPTIONS] [PHOTOS]...
 
 Arguments:
   [PHOTOS]...  Photo files to open in the editor (jpg, jpeg, png, webp, tif, tiff)
@@ -154,17 +154,17 @@ Examples:
 
 ```bash
 # Editor, landscape paper, no margin fuss
-photo-collage-script -O landscape --margin-mm 6 photos/*.jpg
+photo-collage -O landscape --margin-mm 6 photos/*.jpg
 
 # Headless render, verbose, reproducible grid
-photo-collage-script -v --export --seed 4212 -o collage.jpg photos/*.jpg
+photo-collage -v --export --seed 4212 -o collage.jpg photos/*.jpg
 
 # Square post, or a 16:9 screen background
-photo-collage-script --format square photos/*.jpg
-photo-collage-script --format 16x9 -O landscape --dpi 150 -o wallpaper.jpg photos/*.jpg
+photo-collage --format square photos/*.jpg
+photo-collage --format 16x9 -O landscape --dpi 150 -o wallpaper.jpg photos/*.jpg
 
 # Large print: A4 landscape at 600 PPI, lossless
-photo-collage-script -v --export -O landscape --dpi 600 -o collage.png photos/*.jpg
+photo-collage -v --export -O landscape --dpi 600 -o collage.png photos/*.jpg
 ```
 
 Exit codes: `0` success, `1` render/save failure, `2` bad command line.

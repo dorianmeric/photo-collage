@@ -1,4 +1,4 @@
-//! `photo-collage-script` — turn a handful of photos into a print-ready A4 collage.
+//! `photo-collage` — turn a handful of photos into a print-ready A4 collage.
 //!
 //! The crate is deliberately split so the same pipeline can be driven two ways:
 //!
@@ -40,8 +40,8 @@ use crate::logging::LogStore;
 ///
 /// # How to use
 /// ```text
-/// photo-collage-script --export -v -o collage.jpg photos/*.jpg   # scripted
-/// photo-collage-script photos/*.jpg                              # interactive
+/// photo-collage --export -v -o collage.jpg photos/*.jpg   # scripted
+/// photo-collage photos/*.jpg                              # interactive
 /// ```
 ///
 /// # Output
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
     // given, writing …"), and the GUI needs the buffer it returns.
     let logs = logging::init(args.verbose, args.quiet);
     info!(
-        "photo-collage-script {} ({} {} at {} PPI)",
+        "photo-collage {} ({} {} at {} PPI)",
         env!("CARGO_PKG_VERSION"),
         args.format.into_page().label(),
         args.orientation.into_orientation().label(),

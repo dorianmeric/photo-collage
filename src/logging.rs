@@ -21,7 +21,10 @@ const HISTORY_LIMIT: usize = 500;
 
 /// Target prefix of this crate's own log records. Anything else (eframe, wgpu, …) is filtered
 /// separately so `-vv` doesn't drown our messages in renderer noise.
-const CRATE_TARGET: &str = "photo_collage_script";
+///
+/// Taken from Cargo rather than hard-coded, so renaming the package can't silently stop our own
+/// logging (log records use the crate name as their target).
+const CRATE_TARGET: &str = env!("CARGO_CRATE_NAME");
 
 /// One log line, cloned out of the buffer into the GUI.
 #[derive(Clone, Debug)]
