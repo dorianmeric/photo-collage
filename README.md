@@ -54,8 +54,10 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 - **White or black borders** — the page behind the photos (the gutters and the margin) is a solid
   colour you choose with the **Border** control or `--border`: **White** for print, **Black** for a
   dark editorial look. It is baked into the exported file, not just the preview.
-- **Never overwrites by accident** — if the export target already exists, a dialog asks **Overwrite**,
-  **Use a new name** (which writes `collage_2.jpg`, `collage_3.jpg`, … instead) or **Cancel**.
+- **One export button, no accidents** — **Export…** asks where to write (folder and file name) and
+  writes there. The suggested name is never an existing file: it falls back to `collage_2.jpg`,
+  `collage_3.jpg`, … so accepting the dialog can't overwrite an earlier collage; the native picker
+  still asks if you deliberately type over an existing file.
 - **Four page formats, both orientations** — A4 (210 × 297 mm), US Letter (8.5 × 11 in),
   16:9 (297 mm long edge) and Square (210 × 210 mm), each in portrait or landscape. The toolbar
   lists the millimetre size next to every format and the resulting pixel size next to the PPI
@@ -118,11 +120,10 @@ photo-collage-script photos/*.jpg
    the photos between white and black.
 8. **PPI** sets the export resolution: drag it, or click and type any value from 72 to 1200. The
    resulting page size is shown in the status bar (`· 300 PPI · 2480×3508 px`).
-9. **Export** writes to the preset path (from `--output`); if that file is already there you get a dialog
-   offering **Overwrite**, **Use a new name** (it shows the suffixed name it will use, e.g.
-   `collage_2.jpg`) or **Cancel**. **Save as…** picks a new path (the native dialog asks about
-   overwriting itself). **Show Log** reveals the activity log with the reason for anything that
-   failed.
+9. **Export…** opens the save dialog so you choose the folder *and* the name, then writes the page
+   there. The dialog opens in the last used folder with a name already filled in — the previous
+   export's name, or its `_2`/`_3` sibling when that file exists, so pressing Enter never replaces an
+   earlier collage. **Show Log** reveals the activity log with the reason for anything that failed.
 
 The toolbar also shows the seed of the layout on screen, so a grid you like can be reproduced with
 `--seed`.
@@ -135,7 +136,7 @@ Usage: photo-collage-script [OPTIONS] [PHOTOS]...
 Arguments:
   [PHOTOS]...  Photo files to open in the editor (jpg, jpeg, png, webp, tif, tiff)
 Options:
-  -o, --output <PATH>          Where to write the collage; skips the save dialog
+  -o, --output <PATH>          Pre-fills the export dialog (and is the target for --export)
       --export                 Render and save immediately instead of opening a window
       --format <FORMAT>        a4 | letter | 16x9 | square          [default: a4]
   -O, --orientation <O>        portrait | landscape            [default: portrait]
@@ -235,7 +236,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ## Development
 
 ```bash
-cargo test        # 60 unit tests: geometry, framing, deletion, borders, overwrite prompts, icon strip, drop zone, page formats, saving
+cargo test        # 61 unit tests: geometry, framing, deletion, borders, export naming, icon strip, drop zone, page formats, saving
 cargo clippy      # clean
 cargo fmt
 ```
@@ -254,9 +255,9 @@ single `Layout::swap` call.
 - Gestures, in one place: hover a photo and press its **⇄** button to swap, its **magnifier** to zoom
   or its **four-way arrow** to move the photo inside its frame; drag a border to resize; click to
   select; Delete to remove. Dragging on a photo body does nothing, by design.
-- Exporting never silently replaces a file when the target came from `--output` or a repeat press of
-  **Export**: the overwrite dialog appears instead. `--export` on the command line (and the native
-  *Save as* dialog) behave the traditional way and replace without asking.
+- Exporting always goes through the save dialog in the GUI (folder and name), so nothing is replaced
+  unless you type an existing name and confirm the native "replace?" prompt. `--export` on the command
+  line replaces without asking, as CLIs normally do.
 - Changing paper settings (format, orientation, margin, gap, PPI) or rerolling the grid discards
   manual swaps *and* manual border resizes.
 - A dragged border can shrink a side to 8% of its split but no further, so a grid can't be

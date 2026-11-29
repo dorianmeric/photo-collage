@@ -132,9 +132,10 @@ pub struct Args {
     #[arg(value_name = "PHOTOS", value_hint = clap::ValueHint::FilePath)]
     pub photos: Vec<PathBuf>,
 
-    /// Where to write the collage. Skips the save dialog.
+    /// Where to write the collage when exporting.
     ///
-    /// Without --export this pre-fills the export target shown in the GUI.
+    /// With `--export` this is the output file. Without it, the path pre-fills the GUI's export
+    /// dialog (folder and name), so repeat exports start where you left off.
     #[arg(short, long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub output: Option<PathBuf>,
 

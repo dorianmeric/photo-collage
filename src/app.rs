@@ -1976,49 +1976,38 @@ impl CollageApp {
         }
     }
 
-    /// Export to the preset path, or ask for one when there is none.
+    /// Write the collage where the user chooses.
     ///
     /// # What it does
-    /// Implements the "Export A4" button: with `--output` (or after a previous "Save as"), the file
-    /// is written straight to that path so repeat exports are one click.
+    /// The single export entry point: it opens the native save dialog so the user picks the folder
+    /// *and* the file name, then renders and writes there. The dialog opens in the last used folder
+    /// with a name filled in, so accepting it takes one keystroke:
+    ///
+    /// * the remembered path (`--output`, or the previous export) when that file is free;
+    /// * its `_2`/`_3` sibling when it already exists, so pressing Enter never clobbers a file;
+    /// * `Collage-<timestamp>.jpg` when nothing is remembered.
+    ///
+    /// The native picker already asks before replacing an existing file, so the in-app overwrite
+    /// dialog is not repeated for this path.
     ///
     /// # How to use
-    /// The "Export A4" toolbar button.
+    /// The "Export…" toolbar button.
     ///
     /// # Output
-    /// Starts an export job, or opens the save dialog.
+    /// Starts an export job, or leaves everything untouched when the dialog is cancelled.
     fn export_clicked(&mut self, ctx: &egui::Context) {
-        match self.output_path.clone() {
-            // A preset target may already exist from an earlier export, so ask before replacing it.
-            Some(path) => self.start_export_with(ctx, path, true),
-            None => self.pick_output_and_export(ctx),
-        }
-    }
+        let suggested = self.suggested_export_path();
+        let file_name = suggested
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Collage.jpg".to_string());
 
-    /// Ask where to save, then export there.
-    ///
-    /// # What it does
-    /// Suggests `Collage-<timestamp>.jpg`, starts in the last used folder, and remembers the choice
-    /// so the next "Export" reuses it. The native dialog has already asked about overwriting, so the
-    /// in-app overwrite prompt is skipped for this path.
-    ///
-    /// # How to use
-    /// The "Save as…" button, or "Export" when no path is known yet.
-    ///
-    /// # Output
-    /// Starts an export job; cancelling leaves everything untouched.
-    fn pick_output_and_export(&mut self, ctx: &egui::Context) {
-        let suggested = format!("A4-Collage-{}.jpg", logging::utc_compact_timestamp());
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Save the A4 collage")
-            .set_file_name(&suggested)
+            .set_title("Export the collage")
+            .set_file_name(&file_name)
             .add_filter("JPEG (print quality)", &["jpg", "jpeg"])
             .add_filter("PNG (lossless)", &["png"]);
-        if let Some(directory) = self
-            .output_path
-            .as_ref()
-            .and_then(|path| path.parent().map(Path::to_path_buf))
-        {
+        if let Some(directory) = suggested.parent() {
             dialog = dialog.set_directory(directory);
         }
 
@@ -2029,9 +2018,32 @@ impl CollageApp {
                 self.start_export_with(ctx, path, false);
             }
             None => {
-                debug!("export cancelled");
+                debug!("export cancelled at the save dialog");
                 self.status = Status::info("Export cancelled — nothing was written.");
             }
+        }
+    }
+
+    /// The path to pre-fill in the export dialog.
+    ///
+    /// # What it does
+    /// Prefers the remembered destination, but never suggests a file that already exists — it uses
+    /// the suffixed sibling instead (the same `_2`, `_3` rule the overwrite dialog offers), so
+    /// accepting the dialog can't silently replace an earlier export. Falls back to a timestamped
+    /// name in the working directory when nothing is remembered.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// let dialog = FileDialog::new().set_file_name(self.suggested_export_path().file_name()…);
+    /// ```
+    ///
+    /// # Output
+    /// An absolute-ish path whose parent is used as the dialog's starting folder.
+    fn suggested_export_path(&self) -> PathBuf {
+        match &self.output_path {
+            Some(path) if !path.exists() => path.clone(),
+            Some(path) => unique_sibling(path),
+            None => PathBuf::from(format!("Collage-{}.jpg", logging::utc_compact_timestamp())),
         }
     }
 
@@ -2337,21 +2349,17 @@ impl CollageApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(!busy && has_photos, egui::Button::new("Export"))
+                    .add_enabled(!busy && has_photos, egui::Button::new("Export…"))
                     .on_hover_text(match &self.output_path {
-                        Some(path) => format!("Write the page to {}", path.display()),
-                        None => "Choose a file and write the page".to_string(),
+                        Some(path) => format!(
+                            "Choose a folder and name, then write the page (suggested: {})",
+                            path.display()
+                        ),
+                        None => "Choose a folder and file name, then write the page".to_string(),
                     })
                     .clicked()
                 {
                     self.export_clicked(ctx);
-                }
-                if ui
-                    .add_enabled(!busy && has_photos, egui::Button::new("Save as…"))
-                    .on_hover_text("Pick a different destination for the next export")
-                    .clicked()
-                {
-                    self.pick_output_and_export(ctx);
                 }
                 let toggle = if self.show_log {
                     "Hide Log"
@@ -4092,6 +4100,34 @@ mod tests {
             assert!((button.width() - ICON_SIZE).abs() < 1e-3);
             assert!(canvas.contains_rect(button));
         }
+    }
+
+    /// The suggested export name must never point at a file that already exists.
+    #[test]
+    fn suggested_export_path_avoids_existing_files() {
+        let dir = std::env::temp_dir().join("pcs-suggest-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Nothing remembered: a timestamped name in the working directory.
+        let (_ctx, mut app) = test_app(2);
+        let suggested = app.suggested_export_path();
+        let name = suggested.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("Collage-"), "{name}");
+        assert!(name.ends_with(".jpg"), "{name}");
+
+        // A remembered path that is free is offered as-is.
+        let free = dir.join("collage.jpg");
+        app.output_path = Some(free.clone());
+        assert_eq!(app.suggested_export_path(), free);
+
+        // Once it exists, the suffixed sibling is offered instead.
+        std::fs::write(&free, b"x").unwrap();
+        assert_eq!(app.suggested_export_path(), dir.join("collage_2.jpg"));
+        std::fs::write(dir.join("collage_2.jpg"), b"x").unwrap();
+        assert_eq!(app.suggested_export_path(), dir.join("collage_3.jpg"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An existing file must produce a suffixed alternative for the overwrite dialog.
