@@ -277,16 +277,57 @@ pub struct Divider {
     pub ratio: f32,
 }
 
-/// A complete, renderable arrangement: the cells, which photo sits in each cell, the crop anchor
-/// chosen for each cell, and the split tree they were derived from.
+/// How a photo is framed inside its cell: which part of the image is visible.
 ///
-/// `assignment[slot] -> photo index` and `crop[slot] -> index into [`crate::render::CROP_ANCHORS`]`.
-/// All three vectors have the same length (`slots.len()`).
+/// Zoom 1 means "the whole frame fits" (one axis is cropped to match the cell's shape); zoom 2 shows
+/// half as much in each direction. `pan` is where the visible window sits in the leftover slack on
+/// each axis: `0.0` = flush top/left, `0.5` = centred, `1.0` = flush bottom/right. On an axis with no
+/// slack (zoom 1 on the fitting axis) `pan` has no visible effect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crop {
+    /// 1.0 = fit, larger = zoomed in. Kept inside `1.0..=Crop::MAX_ZOOM`.
+    pub zoom: f32,
+    /// Window position within the slack, per axis (`x` = horizontal, `y` = vertical).
+    pub pan: (f32, f32),
+}
+
+impl Crop {
+    /// How far in the user may zoom. Beyond ~8× the source pixels are visibly soft on paper.
+    pub const MAX_ZOOM: f32 = 8.0;
+
+    /// Centred, un-zoomed framing.
+    pub fn centred() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: (0.5, 0.5),
+        }
+    }
+
+    /// Set the zoom, clamped to the allowed range.
+    ///
+    /// # How to use
+    /// `crop.set_zoom(2.0)` shows a quarter of the previously visible area.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(1.0, Self::MAX_ZOOM);
+    }
+}
+
+impl Default for Crop {
+    fn default() -> Self {
+        Self::centred()
+    }
+}
+
+/// A complete, renderable arrangement: the cells, which photo sits in each cell, the framing of
+/// each cell, and the split tree they were derived from.
+///
+/// `assignment[slot] -> photo index` and `crop[slot] -> framing`. Both vectors have the same length
+/// as `slots`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub slots: Vec<Slot>,
     pub assignment: Vec<usize>,
-    pub crop: Vec<usize>,
+    pub crop: Vec<Crop>,
     /// Retained cut tree; `None` for an empty layout. Every non-empty layout has one.
     pub tree: Option<Node>,
 }
@@ -322,14 +363,67 @@ impl Layout {
         self.assignment.swap(a, b);
     }
 
-    /// Advance a cell to the next focal crop anchor, wrapping around.
+    /// Reset a cell's framing to centred and un-zoomed.
     ///
     /// # How to use
-    /// `layout.cycle_crop(slot, CROP_ANCHORS.len())` is what the right-click handler calls.
-    pub fn cycle_crop(&mut self, slot: usize, anchor_count: usize) {
-        if let Some(current) = self.crop.get_mut(slot) {
-            *current = (*current + 1) % anchor_count.max(1);
+    /// The "Reset framing" item in a cell's context menu.
+    pub fn reset_crop(&mut self, slot: usize) {
+        if let Some(crop) = self.crop.get_mut(slot) {
+            *crop = Crop::centred();
         }
+    }
+
+    /// Apply a framing to a cell, clamped by [`Crop`]'s own rules at use time.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// layout.set_crop(slot, Crop { zoom: 2.0, pan: (0.3, 0.5) });
+    /// ```
+    pub fn set_crop(&mut self, slot: usize, crop: Crop) {
+        if let Some(entry) = self.crop.get_mut(slot) {
+            *entry = crop;
+        }
+    }
+
+    /// Remove one cell, giving its area to the neighbouring subtree.
+    ///
+    /// # What it does
+    /// This is the "delete this photo from the collage" operation, and it is deliberately local:
+    /// the split node that owns the cell is replaced by its sibling, so the rest of the grid keeps
+    /// its shape and only the removed cell's area is redistributed. Leaf indices above the removed
+    /// one shift down, photo indices are renumbered, and `reflow` afterwards turns the tree back
+    /// into rectangles.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// layout.remove_slot(slot_holding_the_photo);
+    /// layout.reflow(canvas, margin_px, gutter_px);
+    /// ```
+    ///
+    /// # Output
+    /// The photo index that was removed from this layout, or `None` when the cell does not exist or
+    /// is the last one (a collage needs at least one photo).
+    pub fn remove_slot(&mut self, slot: usize) -> Option<usize> {
+        if self.slots.len() <= 1 || slot >= self.slots.len() {
+            return None;
+        }
+        let tree = self.tree.as_mut()?;
+        if !prune_leaf(tree, slot) {
+            return None;
+        }
+        renumber_leaves(tree, slot);
+
+        // Drop the cell from the parallel vectors, then fix up the photo numbering.
+        let removed_photo = self.assignment.remove(slot);
+        self.crop.remove(slot);
+        for photo in &mut self.assignment {
+            if *photo > removed_photo {
+                *photo -= 1;
+            }
+        }
+        // `reflow` refills exactly one entry per remaining leaf.
+        self.slots.pop();
+        Some(removed_photo)
     }
 
     /// Randomize which photo sits in which cell, keeping the grid itself intact.
@@ -513,7 +607,7 @@ pub fn build_layout(
     Layout {
         slots,
         assignment,
-        crop: vec![0; count],
+        crop: vec![Crop::centred(); count],
         tree: Some(tree),
     }
 }
@@ -876,6 +970,51 @@ fn split_at_path<'a>(node: &'a Node, path: &[bool]) -> Option<&'a Split> {
     }
 }
 
+/// Replace the split node that owns cell `target` with its sibling.
+///
+/// # What it does
+/// Walks the tree looking for a split whose child is the leaf for `target`. When found, the whole
+/// split node is overwritten by the *other* child, so the removed cell's rectangle is absorbed by
+/// the neighbouring subtree and nothing else in the grid has to move.
+///
+/// # Output
+/// `true` when the leaf was found and pruned.
+fn prune_leaf(node: &mut Node, target: usize) -> bool {
+    let Node::Split(split) = node else {
+        return false;
+    };
+
+    // `Node::Leaf` is cheap, so a throwaway placeholder is simpler than juggling Options.
+    let is_target = |candidate: &Node| matches!(candidate, Node::Leaf { slot } if *slot == target);
+    if is_target(&split.first) {
+        let sibling = std::mem::replace(&mut *split.second, Node::Leaf { slot: 0 });
+        *node = sibling;
+        return true;
+    }
+    if is_target(&split.second) {
+        let sibling = std::mem::replace(&mut *split.first, Node::Leaf { slot: 0 });
+        *node = sibling;
+        return true;
+    }
+
+    prune_leaf(&mut split.first, target) || prune_leaf(&mut split.second, target)
+}
+
+/// Shift leaf indices above `removed` down by one, keeping them dense after a removal.
+fn renumber_leaves(node: &mut Node, removed: usize) {
+    match node {
+        Node::Leaf { slot } => {
+            if *slot > removed {
+                *slot -= 1;
+            }
+        }
+        Node::Split(split) => {
+            renumber_leaves(&mut split.first, removed);
+            renumber_leaves(&mut split.second, removed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1119,7 +1258,7 @@ mod tests {
                 3
             ],
             assignment: vec![0, 1, 2],
-            crop: vec![0, 0, 0],
+            crop: vec![Crop::centred(); 3],
             tree: None,
         };
         layout.swap(0, 0);
@@ -1129,9 +1268,9 @@ mod tests {
         assert_eq!(layout.assignment, vec![2, 1, 0]);
     }
 
-    /// Right-click cycling wraps from the last anchor back to the first.
+    /// Right-click cycling test replaced by the free framing API: reset must centre the cell.
     #[test]
-    fn cycle_crop_wraps_around() {
+    fn crop_reset_and_clamp() {
         let mut layout = Layout {
             slots: vec![Slot {
                 x: 0,
@@ -1140,12 +1279,70 @@ mod tests {
                 h: 10,
             }],
             assignment: vec![0],
-            crop: vec![0],
+            crop: vec![Crop::centred()],
             tree: None,
         };
-        for expected in [1, 2, 3, 4, 0] {
-            layout.cycle_crop(0, 5);
-            assert_eq!(layout.crop[0], expected);
+
+        let mut crop = layout.crop[0];
+        crop.set_zoom(99.0);
+        assert!((crop.zoom - Crop::MAX_ZOOM).abs() < 1e-6);
+        crop.set_zoom(0.1);
+        assert!((crop.zoom - 1.0).abs() < 1e-6);
+        crop.pan = (-9.0, 9.0);
+
+        layout.set_crop(0, crop);
+        assert_eq!(layout.crop[0].pan, (-9.0, 9.0));
+        layout.reset_crop(0);
+        assert_eq!(layout.crop[0], Crop::centred());
+    }
+
+    /// Deleting a photo must shrink the grid by one cell and keep everything tiled.
+    #[test]
+    fn removing_a_cell_keeps_the_page_tiled() {
+        let canvas = a4().canvas_px(300);
+        for removed in 0..6 {
+            let (mut rng, _) = make_rng(Some(31));
+            let mut layout = build_layout(&[1.0; 6], canvas, 118, 47, &mut rng);
+            let removed_photo = layout.remove_slot(removed).unwrap();
+            layout.reflow(canvas, 118, 47);
+
+            assert_eq!(layout.len(), 5, "removed {removed}");
+            assert_eq!(layout.assignment.len(), 5);
+            assert_eq!(layout.crop.len(), 5);
+
+            // Photo numbering must stay dense after the removal, because the GUI's photo list
+            // shrinks by the same index.
+            let mut photos = layout.assignment.clone();
+            photos.sort_unstable();
+            assert_eq!(photos, (0..5).collect::<Vec<_>>(), "removed {removed}");
+            assert!(removed_photo < 6);
+
+            // Still inside the page and never overlapping.
+            for (index, slot) in layout.slots.iter().enumerate() {
+                assert!(slot.w >= 1 && slot.h >= 1);
+                assert!(slot.x >= 118 && slot.y >= 118);
+                assert!(slot.x + slot.w <= canvas.0 - 118);
+                assert!(slot.y + slot.h <= canvas.1 - 118);
+                for other in &layout.slots[index + 1..] {
+                    let overlap = slot.x < other.x + other.w
+                        && other.x < slot.x + slot.w
+                        && slot.y < other.y + other.h
+                        && other.y < slot.y + slot.h;
+                    assert!(!overlap, "{slot:?} overlaps {other:?}");
+                }
+            }
         }
+    }
+
+    /// The last cell must not be removable: a collage with no photos is not a collage.
+    #[test]
+    fn removing_the_only_cell_is_refused() {
+        let canvas = a4().canvas_px(300);
+        let (mut rng, _) = make_rng(Some(4));
+        let mut layout = build_layout(&[1.0], canvas, 118, 47, &mut rng);
+        assert!(layout.remove_slot(0).is_none());
+        assert_eq!(layout.len(), 1);
+        // Out-of-range indices are ignored too.
+        assert!(layout.remove_slot(7).is_none());
     }
 }

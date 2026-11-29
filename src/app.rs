@@ -1,4 +1,3 @@
-//! Interactive front-end: preview the grid, swap photos by click *or* drag-and-drop, export.
 //!
 //! Design notes that are easy to miss when reading the code:
 //!
@@ -24,10 +23,10 @@ use rayon::prelude::*;
 
 use crate::cli::Config;
 use crate::grid::{
-    self, Axis, Divider, Layout, MAX_DPI, MIN_DPI, Orientation, PageFormat, PageSize,
+    self, Axis, Crop, Divider, Layout, MAX_DPI, MIN_DPI, Orientation, PageFormat, PageSize,
 };
 use crate::logging::{self, Entry, LogStore};
-use crate::render::{self, CROP_ANCHOR_NAMES, CROP_ANCHORS};
+use crate::render;
 
 /// Page shadow/dark backing behind the sheet.
 const BACKDROP: egui::Color32 = egui::Color32::from_rgb(28, 28, 30);
@@ -83,6 +82,37 @@ struct ResizeState {
     original_ratio: f32,
     /// Ratio currently applied, used for the release message.
     applied_ratio: f32,
+}
+
+/// A framing gesture in progress: zooming with a corner handle, or panning the photo itself.
+#[derive(Clone, Copy, Debug)]
+struct CropDrag {
+    /// Cell being re-framed.
+    slot: usize,
+    /// What the gesture does.
+    kind: CropDragKind,
+}
+
+/// Which framing gesture is running, plus the state that makes it relative to where it started.
+#[derive(Clone, Copy, Debug)]
+enum CropDragKind {
+    /// Dragging a corner handle: zoom scales with the pointer's distance from the cell centre.
+    Zoom {
+        start_zoom: f32,
+        start_distance: f32,
+        centre: egui::Pos2,
+        /// Framing before the gesture, restored if it is aborted.
+        start_crop: Crop,
+    },
+    /// Dragging the photo itself: pan follows the pointer, limited to the available slack.
+    Pan {
+        start_pointer: egui::Pos2,
+        start_pan: (f32, f32),
+        /// Remaining slack per axis, in screen pixels (0 means that axis cannot move).
+        slack_screen: (f32, f32),
+        /// Framing before the gesture, restored if it is aborted.
+        start_crop: Crop,
+    },
 }
 
 /// Severity of the one-line status message.
@@ -269,6 +299,8 @@ pub struct CollageApp {
     drag: Option<DragState>,
     /// Active drag of a *divider* (border) between two cells, or `None`.
     resize: Option<ResizeState>,
+    /// Active pan/zoom of a photo inside its cell, or `None`.
+    crop_drag: Option<CropDrag>,
     /// One-line status for the status bar.
     status: Status,
     /// Background job in flight, if any.
@@ -344,6 +376,7 @@ impl CollageApp {
             selection: None,
             drag: None,
             resize: None,
+            crop_drag: None,
             status,
             job: None,
             output_path: config.output.clone(),
@@ -992,29 +1025,88 @@ impl CollageApp {
         }
     }
 
-    /// Advance the crop anchor of one cell (right-click).
+    /// Reset the framing of one cell back to centred and un-zoomed.
     ///
     /// # What it does
-    /// Cycles centre → top → bottom → left → right for that cell only, which is how you stop a
-    /// head from being cut off in a tall slot.
+    /// Discards any zoom/pan the user applied to that cell, which is the "undo my framing fiddling"
+    /// action available from the cell context menu.
     ///
     /// # How to use
-    /// Called from the right-click handler in [`Self::handle_slot_interactions`].
+    /// Called by the "Reset framing" menu item in [`Self::handle_slot_interactions`].
     ///
     /// # Output
-    /// Updates `layout.crop[slot]` and names the new anchor in the status bar.
-    fn cycle_crop_anchor(&mut self, slot: usize) {
+    /// Updates `layout.crop[slot]` and reports it in the status bar.
+    fn reset_crop(&mut self, slot: usize) {
         if slot >= self.layout.crop.len() {
             return;
         }
-        self.layout.cycle_crop(slot, CROP_ANCHORS.len());
-        let anchor_index = self.layout.crop[slot] % CROP_ANCHOR_NAMES.len();
-        let name = CROP_ANCHOR_NAMES[anchor_index];
-        debug!("cell {} crop anchor -> {name}", slot + 1);
+        self.layout.reset_crop(slot);
+        debug!("cell {} framing reset", slot + 1);
         self.status = Status::info(format!(
-            "Cell {} now keeps the {name} of its photo (right-click again to change).",
+            "Cell {} is back to a centred, un-zoomed framing.",
             slot + 1
         ));
+    }
+
+    /// Remove the photo in `slot` from the collage.
+    ///
+    /// # What it does
+    /// Deletes the photo from both the layout and the loaded set: the cell is pruned out of the
+    /// split tree (its neighbour takes the space), the remaining photos are renumbered, and the
+    /// grid is re-flowed so there is genuinely one photo fewer. Refuses when only one photo is
+    /// left, because an empty collage has nothing to draw.
+    ///
+    /// # How to use
+    /// Bound to the Delete key and to the "Delete photo" context-menu item.
+    ///
+    /// # Output
+    /// Shrinks `self.photos` and `self.layout`, drops the texture, and reports the new count.
+    fn delete_photo(&mut self, slot: usize) {
+        if self.photos.len() <= 1 {
+            self.status =
+                Status::warning("This is the last photo — the collage needs at least one.")
+                    .with_hint("Use 'Select Photos' to choose a different set.");
+            return;
+        }
+        if slot >= self.layout.len() {
+            return;
+        }
+
+        let removed = self.layout.remove_slot(slot);
+        let Some(photo_index) = removed else {
+            self.status = Status::warning("Could not remove that photo.");
+            return;
+        };
+
+        // Drop the photo (and with it the texture) and clear any gesture that pointed into it.
+        let path = self
+            .photos
+            .get(photo_index)
+            .map(|photo| photo.path.clone())
+            .unwrap_or_default();
+        if photo_index < self.photos.len() {
+            self.photos.remove(photo_index);
+        }
+        self.layout
+            .reflow(self.canvas_px(), self.margin_px(), self.gutter_px());
+        self.selection = None;
+        self.drag = None;
+        self.resize = None;
+        self.crop_drag = None;
+
+        info!(
+            "removed {} from the collage: {} photos left",
+            path.display(),
+            self.photos.len()
+        );
+        self.status = Status::success(format!(
+            "Removed {} — {} photos left.",
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "photo".to_string()),
+            self.photos.len()
+        ))
+        .with_hint("'New Layout' rerolls the grid; the remaining photos keep their cells.");
     }
 
     /// Start a drag from a cell.
@@ -1508,15 +1600,17 @@ impl CollageApp {
     /// Paints the grid plus 2 highlight outlines.
     fn paint_slots(&self, painter: &egui::Painter, slot_rects: &[egui::Rect]) {
         for (index, slot_rect) in slot_rects.iter().enumerate() {
+            let Some(slot) = self.layout.slots.get(index).copied() else {
+                continue;
+            };
             let photo_index = self.preview_photo_index(index);
-            let photo = &self.photos[photo_index];
-            let slot = self.layout.slots[index];
+            let Some(photo) = self.photos.get(photo_index) else {
+                continue;
+            };
 
             // Crop to fill the cell without distorting the photo — identical maths to the export.
-            let anchor_index =
-                self.layout.crop.get(index).copied().unwrap_or(0) % CROP_ANCHORS.len();
-            let (u0, v0, u1, v1) =
-                render::compute_crop_uv(photo.aspect, slot.aspect(), CROP_ANCHORS[anchor_index]);
+            let crop = self.layout.crop.get(index).copied().unwrap_or_default();
+            let (u0, v0, u1, v1) = render::compute_crop_uv(photo.aspect, slot.aspect(), crop);
             let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
 
             painter.image(photo.texture.id(), *slot_rect, uv, egui::Color32::WHITE);
@@ -1532,6 +1626,16 @@ impl CollageApp {
                 egui::Stroke::new(3.0, ACCENT),
                 egui::StrokeKind::Inside,
             );
+            // Corner handles: drag any of them to zoom the photo inside this cell.
+            for handle in corner_handles(*rect) {
+                painter.rect_filled(handle, 2.0, egui::Color32::WHITE);
+                painter.rect_stroke(
+                    handle,
+                    2.0,
+                    egui::Stroke::new(2.0, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
 
         // Drag source + drop target outlines.
@@ -1893,6 +1997,12 @@ impl CollageApp {
                         .color(MUTED),
                 );
             });
+        } else {
+            // Keep the second row even when there is no hint: the panel's height decides how much
+            // room the canvas gets, so a status change must not make the page jump around.
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(" ").small());
+            });
         }
         ui.add_space(4.0);
     }
@@ -2004,7 +2114,6 @@ impl CollageApp {
     /// May change `selection`, `drag`, `layout.crop` or the photo assignment.
     fn handle_slot_interactions(&mut self, ui: &mut egui::Ui, slot_rects: &[egui::Rect]) {
         let mut clicked = None;
-        let mut secondary_clicked = None;
         let mut drag_started = None;
 
         for (index, slot_rect) in slot_rects.iter().enumerate() {
@@ -2017,16 +2126,47 @@ impl CollageApp {
             if response.clicked() {
                 clicked = Some(index);
             }
-            if response.secondary_clicked() {
-                secondary_clicked = Some(index);
-            }
             if response.drag_started() {
                 drag_started = Some(index);
             }
-            if response.hovered() && self.drag.is_none() {
-                // Hint that cells are grabbable before the user commits to a click.
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+
+            // Hover feedback: a corner of the *selected* cell zooms, the body of it pans, anything
+            // else swaps. Read from the pointer position rather than registering four extra
+            // widgets, so the gesture decision can never be stolen by an overlapping hit area.
+            if response.hovered() && self.drag.is_none() && self.crop_drag.is_none() {
+                let pointer = ui.ctx().pointer_latest_pos();
+                let over_corner = self.selection == Some(index)
+                    && pointer.is_some_and(|position| {
+                        corner_handles(*slot_rect)
+                            .iter()
+                            .any(|handle| handle.contains(position))
+                    });
+                ui.ctx().set_cursor_icon(if over_corner {
+                    egui::CursorIcon::ResizeNwSe
+                } else if self.selection == Some(index) {
+                    egui::CursorIcon::Move
+                } else {
+                    egui::CursorIcon::Grab
+                });
             }
+
+            // Right-click menu: framing reset and removal. Replaces the old anchor cycling.
+            response.context_menu(|ui| {
+                ui.label(egui::RichText::new(format!("Cell {}", index + 1)).strong());
+                ui.separator();
+                if ui.button("Reset framing").clicked() {
+                    self.reset_crop(index);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(self.photos.len() > 1, egui::Button::new("Delete photo"))
+                    .on_hover_text("Remove this photo from the collage (Delete key)")
+                    .clicked()
+                {
+                    self.delete_photo(index);
+                    ui.close();
+                }
+            });
         }
 
         // Clicks only fire when egui did *not* treat the gesture as a drag, so the order here is
@@ -2034,14 +2174,278 @@ impl CollageApp {
         if let Some(index) = clicked {
             self.handle_click(index);
         }
-        if let Some(index) = secondary_clicked {
-            self.cycle_crop_anchor(index);
-        }
-        if let Some(index) = drag_started {
-            self.begin_drag(index);
+        if let Some(index) = drag_started
+            && self.drag.is_none()
+        {
+            // A drag on the selected cell re-frames its photo (corner = zoom, body = pan); a drag
+            // on any other cell swaps two photos.
+            let rect = slot_rects.get(index).copied();
+            // Decide from the *press* position: during a fast drag the pointer has already moved
+            // away from the corner by the time the event is handled.
+            let position = ui
+                .ctx()
+                .input(|input| input.pointer.press_origin())
+                .or_else(|| ui.ctx().pointer_latest_pos());
+            match (self.selection == Some(index), rect, position) {
+                (true, Some(rect), Some(position)) => {
+                    if corner_handles(rect)
+                        .iter()
+                        .any(|handle| handle.contains(position))
+                    {
+                        self.begin_zoom(index, position, rect);
+                    } else {
+                        self.begin_pan(index, ui, slot_rects);
+                    }
+                }
+                _ => self.begin_drag(index),
+            }
         }
 
         self.update_drag(ui, slot_rects);
+    }
+
+    /// Start panning the photo inside the selected cell.
+    ///
+    /// # What it does
+    /// Records where the pointer is, the current pan and how much slack the photo has on each axis
+    /// (in screen pixels) so later pointer movement becomes a pan delta that can never slide the
+    /// photo past its own edge.
+    ///
+    /// # How to use
+    /// Called from [`Self::handle_slot_interactions`] when a drag starts on the *selected* cell.
+    ///
+    /// # Output
+    /// `self.crop_drag` becomes `Some(Pan)`.
+    fn begin_pan(&mut self, slot: usize, ui: &egui::Ui, slot_rects: &[egui::Rect]) {
+        let Some(rect) = slot_rects.get(slot).copied() else {
+            return;
+        };
+        let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+            return;
+        };
+        let crop = self.layout.crop.get(slot).copied().unwrap_or_default();
+        let photo_index = self.preview_photo_index(slot);
+        let Some(photo) = self.photos.get(photo_index) else {
+            return;
+        };
+        let slot_geometry = self.layout.slots[slot];
+
+        // Slack = how far the photo can still slide inside the cell at the current zoom.
+        let (fit_u, fit_v) = render::crop_spans(photo.aspect, slot_geometry.aspect());
+        let zoom = crop.zoom.clamp(1.0, Crop::MAX_ZOOM);
+        let slack_x = (1.0 - (fit_u / zoom).clamp(0.01, 1.0)) * rect.width();
+        let slack_y = (1.0 - (fit_v / zoom).clamp(0.01, 1.0)) * rect.height();
+
+        self.selection = Some(slot);
+        self.crop_drag = Some(CropDrag {
+            slot,
+            kind: CropDragKind::Pan {
+                start_pointer: pointer,
+                start_pan: crop.pan,
+                slack_screen: (slack_x, slack_y),
+                start_crop: crop,
+            },
+        });
+        debug!(
+            "pan started in cell {} (slack {slack_x:.0}×{slack_y:.0} px)",
+            slot + 1
+        );
+    }
+
+    /// Start zooming the selected photo by dragging one of its corner handles.
+    ///
+    /// # What it does
+    /// Dragging a corner changes the zoom proportionally to how far the pointer moved towards or
+    /// away from the cell centre: inward reveals less of the photo (more zoom), outward reveals
+    /// more, down to the fit crop.
+    ///
+    /// # How to use
+    /// Called from [`Self::handle_crop_handles`] when egui reports `drag_started` on a handle.
+    ///
+    /// # Output
+    /// `self.crop_drag` becomes `Some(Zoom)`.
+    fn begin_zoom(&mut self, slot: usize, pointer: egui::Pos2, rect: egui::Rect) {
+        let crop = self.layout.crop.get(slot).copied().unwrap_or_default();
+        let centre = rect.center();
+        let start_distance = (pointer - centre).length().max(1.0);
+        self.selection = Some(slot);
+        self.crop_drag = Some(CropDrag {
+            slot,
+            kind: CropDragKind::Zoom {
+                start_zoom: crop.zoom,
+                start_distance,
+                centre,
+                start_crop: crop,
+            },
+        });
+        debug!("zoom started in cell {} at {:.2}×", slot + 1, crop.zoom);
+    }
+
+    /// Apply the active pan/zoom gesture, then finish or revert it.
+    ///
+    /// # What it does
+    /// * While dragging: pans or zooms the cell's [`Crop`] live, clamped by the cell's slack (pan)
+    ///   or by `Crop::MAX_ZOOM` (zoom). Only the photo inside the cell changes; the grid does not.
+    /// * On release: keeps the framing and reports the zoom.
+    /// * On abort (Escape, focus loss): restores the framing from before the gesture.
+    ///
+    /// # How to use
+    /// Called every frame from [`Self::canvas_ui`]; a no-op unless a framing gesture is running.
+    ///
+    /// # Output
+    /// Mutates `layout.crop[slot]` and `self.crop_drag`.
+    fn update_crop_drag(&mut self, ui: &egui::Ui) {
+        let Some(drag) = self.crop_drag else {
+            return;
+        };
+        let slot = drag.slot;
+
+        match drag.kind {
+            CropDragKind::Zoom {
+                start_zoom,
+                start_distance,
+                centre,
+                ..
+            } => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+                    let distance = (pointer - centre).length();
+                    let mut crop = self.layout.crop.get(slot).copied().unwrap_or_default();
+                    crop.set_zoom(zoom_from_distance(start_zoom, start_distance, distance));
+                    self.layout.set_crop(slot, crop);
+                }
+            }
+            CropDragKind::Pan {
+                start_pointer,
+                start_pan,
+                slack_screen,
+                ..
+            } => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+                    let delta = pointer - start_pointer;
+                    let mut crop = self.layout.crop.get(slot).copied().unwrap_or_default();
+                    crop.pan = pan_from_delta(start_pan, delta, slack_screen);
+                    self.layout.set_crop(slot, crop);
+                }
+            }
+        }
+
+        let released = ui
+            .ctx()
+            .input(|input| input.pointer.button_released(egui::PointerButton::Primary));
+        let aborted = ui.ctx().input(|input| {
+            !input.pointer.primary_down() || !input.focused || input.key_pressed(egui::Key::Escape)
+        });
+
+        if released {
+            self.crop_drag = None;
+            let crop = self.layout.crop.get(slot).copied().unwrap_or_default();
+            info!(
+                "cell {} framing: {:.2}× zoom, pan ({:.2}, {:.2})",
+                slot + 1,
+                crop.zoom,
+                crop.pan.0,
+                crop.pan.1
+            );
+            self.status = Status::info(format!(
+                "Cell {} framing: {:.1}× zoom (right-click → Reset framing to undo).",
+                slot + 1,
+                crop.zoom
+            ));
+        } else if aborted {
+            let start_crop = match drag.kind {
+                CropDragKind::Zoom { start_crop, .. } | CropDragKind::Pan { start_crop, .. } => {
+                    start_crop
+                }
+            };
+            self.layout.set_crop(slot, start_crop);
+            self.crop_drag = None;
+            debug!("framing gesture aborted, restored");
+            self.status = Status::info("Framing cancelled — the photo is back where it was.");
+        }
+    }
+
+    /// Delete the selected photo when the user presses Delete or Backspace.
+    ///
+    /// # What it does
+    /// Keyboard half of the "remove a photo" feature. Ignored while a text field (e.g. an editable
+    /// DragValue) has focus, so typing a number never deletes anything.
+    ///
+    /// # How to use
+    /// Called once per frame from [`Self::canvas_ui`].
+    ///
+    /// # Output
+    /// May shrink the collage by one photo.
+    fn handle_delete_key(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let pressed = ctx.input(|input| {
+            input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace)
+        });
+        if !pressed {
+            return;
+        }
+        if let Some(selected) = self.selection {
+            debug!("delete key pressed for cell {}", selected + 1);
+            self.delete_photo(selected);
+        }
+    }
+
+    /// Screen-space geometry derived from the current layout: cell rects, dividers and their hit
+    /// strips.
+    ///
+    /// # What it does
+    /// Maps canvas pixels to screen pixels. It is a function rather than inline expressions because
+    /// the layout can change *during* a frame (a photo deleted, a border dragged), and the painting
+    /// that follows the interactions has to use the new geometry.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// let (cells, dividers, strips) = self.screen_geometry(page, scale);
+    /// ```
+    ///
+    /// # Output
+    /// `(cell_rects, dividers, divider_hit_strips)` in screen coordinates.
+    fn screen_geometry(
+        &self,
+        page: egui::Rect,
+        scale: f32,
+    ) -> (Vec<egui::Rect>, Vec<Divider>, Vec<egui::Rect>) {
+        let slot_rects: Vec<egui::Rect> = self
+            .layout
+            .slots
+            .iter()
+            .map(|slot| {
+                egui::Rect::from_min_size(
+                    page.min + egui::vec2(slot.x as f32, slot.y as f32) * scale,
+                    egui::vec2(slot.w as f32, slot.h as f32) * scale,
+                )
+            })
+            .collect();
+
+        let (canvas_w, canvas_h) = self.canvas_px();
+        let dividers =
+            self.layout
+                .dividers((canvas_w, canvas_h), self.margin_px(), self.gutter_px());
+        // Hit areas are inflated a few pixels along the drag axis so a thin gap stays grabbable on a
+        // scaled-down page; the grey fill itself uses the real strip so no photo pixels are hidden.
+        let divider_strips: Vec<egui::Rect> = dividers
+            .iter()
+            .map(|divider| {
+                let strip = egui::Rect::from_min_size(
+                    page.min + egui::vec2(divider.strip.x as f32, divider.strip.y as f32) * scale,
+                    egui::vec2(divider.strip.w as f32, divider.strip.h as f32) * scale,
+                );
+                match divider.axis {
+                    Axis::Vertical => strip.expand2(egui::vec2(4.0, 0.0)),
+                    Axis::Horizontal => strip.expand2(egui::vec2(0.0, 4.0)),
+                }
+            })
+            .collect();
+
+        (slot_rects, dividers, divider_strips)
     }
 
     /// Paint the page and handle its interactions.
@@ -2098,38 +2502,8 @@ impl CollageApp {
             );
         }
 
-        // Cell rectangles in screen space, cached for interaction + painting.
-        let slot_rects: Vec<egui::Rect> = self
-            .layout
-            .slots
-            .iter()
-            .map(|slot| {
-                egui::Rect::from_min_size(
-                    page.min + egui::vec2(slot.x as f32, slot.y as f32) * scale,
-                    egui::vec2(slot.w as f32, slot.h as f32) * scale,
-                )
-            })
-            .collect();
-
-        // Cell borders (the gutter bands) in screen space. Hit areas are inflated a few pixels
-        // along the drag axis so a thin gap is still easy to grab on a scaled-down page; the grey
-        // fill itself uses the real strip so no photo pixels get covered.
-        let dividers =
-            self.layout
-                .dividers((canvas_w, canvas_h), self.margin_px(), self.gutter_px());
-        let divider_strips: Vec<egui::Rect> = dividers
-            .iter()
-            .map(|divider| {
-                let strip = egui::Rect::from_min_size(
-                    page.min + egui::vec2(divider.strip.x as f32, divider.strip.y as f32) * scale,
-                    egui::vec2(divider.strip.w as f32, divider.strip.h as f32) * scale,
-                );
-                match divider.axis {
-                    Axis::Vertical => strip.expand2(egui::vec2(4.0, 0.0)),
-                    Axis::Horizontal => strip.expand2(egui::vec2(0.0, 4.0)),
-                }
-            })
-            .collect();
+        // Cell rectangles, borders and their hit strips in screen space.
+        let (slot_rects, dividers, divider_strips) = self.screen_geometry(page, scale);
 
         // Interaction is disabled while a job runs: swapping cells that are being exported would
         // be confusing even though the export uses a snapshot.
@@ -2137,11 +2511,21 @@ impl CollageApp {
         if self.job.is_none() {
             hovered_divider = self.handle_divider_interactions(ui, &dividers, &divider_strips);
             self.update_resize(ui, page.min, scale);
-            // A live resize owns the pointer; don't let cell clicks/drags fight it.
+            self.handle_delete_key(ui.ctx());
+            // A live resize, swap-drag or framing gesture owns the pointer; cell clicks and corner
+            // handles must not fight it.
             if self.resize.is_none() {
-                self.handle_slot_interactions(ui, &slot_rects);
+                self.update_crop_drag(ui);
+                if self.drag.is_none() && self.crop_drag.is_none() {
+                    self.handle_slot_interactions(ui, &slot_rects);
+                }
             }
         }
+
+        // Interactions can change the layout (a photo deleted, a border moved), so re-derive the
+        // geometry before painting: painting stale lists would draw obsolete cells and panic on
+        // the index when the cell count shrank.
+        let (slot_rects, dividers, divider_strips) = self.screen_geometry(page, scale);
 
         self.paint_slots(&painter, &slot_rects);
         self.paint_divider_fill(&painter, &dividers, &divider_strips, hovered_divider);
@@ -2263,6 +2647,87 @@ fn ratio_for_pointer(
     (along - origin - gutter_px as f32 / 2.0) / available
 }
 
+/// Screen rectangles of the four zoom handles of a cell (top-left, top-right, bottom-right,
+/// bottom-left).
+///
+/// # What it does
+/// Centres a small square on each corner of the cell. The squares are the grab targets for the
+/// zoom gesture, and they are what makes "resize the photo inside its frame" discoverable.
+///
+/// # How to use
+/// ```ignore
+/// for handle in corner_handles(cell_rect) { /* paint + interact */ }
+/// ```
+///
+/// # Output
+/// Four `Rect`s in screen coordinates, in clockwise order from the top-left corner.
+fn corner_handles(rect: egui::Rect) -> [egui::Rect; 4] {
+    const HANDLE: f32 = 13.0;
+    [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ]
+    .map(|corner| egui::Rect::from_center_size(corner, egui::vec2(HANDLE, HANDLE)))
+}
+
+/// Zoom implied by dragging a corner handle.
+///
+/// # What it does
+/// Uses the ratio between the distance from the cell centre when the drag started and now, so the
+/// zoom follows the pointer rather than accumulating per-frame deltas (which would drift). Pulling
+/// the handle inward (shorter distance) zooms in.
+///
+/// # How to use
+/// ```ignore
+/// let zoom = zoom_from_distance(start_zoom, start_distance, current_distance);
+/// crop.set_zoom(zoom); // clamps to 1.0..=Crop::MAX_ZOOM
+/// ```
+///
+/// # Output
+/// The unclamped zoom factor; `Crop::set_zoom` applies the limits.
+fn zoom_from_distance(start_zoom: f32, start_distance: f32, current_distance: f32) -> f32 {
+    let current = current_distance.max(1.0);
+    start_zoom * (start_distance.max(1.0) / current)
+}
+
+/// Pan implied by dragging the photo itself.
+///
+/// # What it does
+/// Converts a pointer delta in screen pixels into a change of [`Crop::pan`], dividing by the slack
+/// the photo has on each axis so dragging across the whole slack moves the framing exactly 0 → 1.
+/// The sign is inverted because the crop window moves opposite to the photo: dragging the picture
+/// right means showing more of its left side.
+///
+/// # How to use
+/// ```ignore
+/// crop.pan = pan_from_delta(start_pan, delta, slack_screen);
+/// ```
+///
+/// # Output
+/// A clamped `(x, y)` pan in `0.0..=1.0`.
+fn pan_from_delta(
+    start_pan: (f32, f32),
+    delta: egui::Vec2,
+    slack_screen: (f32, f32),
+) -> (f32, f32) {
+    let dx = if slack_screen.0 > 1.0 {
+        -delta.x / slack_screen.0
+    } else {
+        0.0
+    };
+    let dy = if slack_screen.1 > 1.0 {
+        -delta.y / slack_screen.1
+    } else {
+        0.0
+    };
+    (
+        (start_pan.0 + dx).clamp(0.0, 1.0),
+        (start_pan.1 + dy).clamp(0.0, 1.0),
+    )
+}
+
 /// Normalize a path returned by the native save dialog to a format the writer supports.
 ///
 /// # What it does
@@ -2307,7 +2772,164 @@ fn ensure_image_extension(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grid::{MAX_RATIO, MIN_RATIO, Orientation, make_rng};
+    use crate::grid::{MAX_RATIO, MIN_RATIO, Orientation, PageFormat, PageSize, make_rng};
+    use std::sync::Arc;
+
+    /// The default page used by most of these tests.
+    fn a4() -> PageSize {
+        PageSize::new(PageFormat::A4, Orientation::Portrait)
+    }
+
+    /// Build an app state with `count` dummy photos and a real layout, without opening a window.
+    ///
+    /// Textures are created through a headless egui context, which is enough for the bookkeeping
+    /// these tests exercise (they never paint).
+    fn test_app(count: usize) -> (egui::Context, CollageApp) {
+        let ctx = egui::Context::default();
+        let photos: Vec<PhotoItem> = (0..count)
+            .map(|index| {
+                let image = egui::ColorImage::filled([4, 4], egui::Color32::from_rgb(10, 20, 30));
+                PhotoItem {
+                    path: PathBuf::from(format!("photo-{index}.jpg")),
+                    texture: ctx.load_texture(format!("t{index}"), image, Default::default()),
+                    aspect: 1.0,
+                }
+            })
+            .collect();
+        let (mut rng, _) = make_rng(Some(9));
+        let layout = grid::build_layout(&vec![1.0; count], a4().canvas_px(300), 118, 47, &mut rng);
+
+        let app = CollageApp {
+            photos,
+            incoming: Vec::new(),
+            layout,
+            format: PageFormat::A4,
+            orientation: Orientation::Portrait,
+            margin_mm: 10.0,
+            gap_mm: 4.0,
+            dpi: 300,
+            seed: None,
+            last_seed: None,
+            selection: Some(2),
+            drag: None,
+            resize: None,
+            crop_drag: None,
+            status: Status::info("test"),
+            job: None,
+            output_path: None,
+            failed_photos: Vec::new(),
+            logs: Arc::new(LogStore::default()),
+            log_revision: 0,
+            log_snapshot: Vec::new(),
+            last_page_debug: None,
+            show_log: false,
+            log_errors_only: false,
+        };
+        (ctx, app)
+    }
+
+    /// Deleting a photo must shrink both the photo list and the grid, and renumber cleanly.
+    #[test]
+    fn deleting_a_photo_keeps_photos_and_layout_in_step() {
+        let (_ctx, mut app) = test_app(6);
+        let removed_index = app.layout.photo_for_slot(2);
+        app.selection = Some(2);
+
+        app.delete_photo(2);
+
+        assert_eq!(app.photos.len(), 5, "one photo fewer");
+        assert_eq!(app.layout.len(), 5, "one cell fewer");
+        assert_eq!(app.layout.assignment.len(), 5);
+        assert_eq!(app.layout.crop.len(), 5);
+        assert_eq!(app.selection, None, "selection is cleared");
+
+        // The removed photo is gone and the rest are still referenced exactly once.
+        let mut photos = app.layout.assignment.clone();
+        photos.sort_unstable();
+        assert_eq!(photos, (0..5).collect::<Vec<_>>());
+
+        // The photo list shifted down exactly like the numbering did: everything after the removed
+        // index moved up by one, nothing was lost.
+        for (index, item) in app.photos.iter().enumerate() {
+            let expected = if index < removed_index {
+                index
+            } else {
+                index + 1
+            };
+            assert_eq!(item.path, PathBuf::from(format!("photo-{expected}.jpg")));
+        }
+
+        // Still tiled after the re-flow.
+        let canvas = app.canvas_px();
+        for (index, slot) in app.layout.slots.iter().enumerate() {
+            assert!(slot.w >= 1 && slot.h >= 1);
+            assert!(slot.x + slot.w <= canvas.0 && slot.y + slot.h <= canvas.1);
+            for other in &app.layout.slots[index + 1..] {
+                let overlap = slot.x < other.x + other.w
+                    && other.x < slot.x + slot.w
+                    && slot.y < other.y + other.h
+                    && other.y < slot.y + slot.h;
+                assert!(!overlap);
+            }
+        }
+    }
+
+    /// The last remaining photo must not be deletable.
+    #[test]
+    fn deleting_the_last_photo_is_refused() {
+        let (_ctx, mut app) = test_app(1);
+        app.selection = Some(0);
+        app.delete_photo(0);
+        assert_eq!(app.photos.len(), 1);
+        assert_eq!(app.layout.len(), 1);
+        assert_eq!(app.status.severity, Severity::Warning);
+    }
+
+    /// Zoom must follow the pointer distance and stay inside the allowed range.
+    #[test]
+    fn zoom_from_distance_is_proportional_and_clamped() {
+        // Pulling the handle to half the distance doubles the zoom.
+        assert!((zoom_from_distance(1.0, 100.0, 50.0) - 2.0).abs() < 1e-6);
+        // Pushing it out halves the zoom (then clamps to the fit crop).
+        assert!((zoom_from_distance(2.0, 100.0, 200.0) - 1.0).abs() < 1e-6);
+
+        let mut crop = Crop::centred();
+        crop.set_zoom(zoom_from_distance(1.0, 100.0, 1.0));
+        assert!((crop.zoom - Crop::MAX_ZOOM).abs() < 1e-6);
+        crop.set_zoom(zoom_from_distance(1.0, 1.0, 1000.0));
+        assert!((crop.zoom - 1.0).abs() < 1e-6);
+    }
+
+    /// Panning must follow the pointer, stop at the photo edges, and ignore axes with no slack.
+    #[test]
+    fn pan_from_delta_respects_slack_and_limits() {
+        // Dragging right shows more of the left side: pan decreases.
+        let pan = pan_from_delta((0.5, 0.5), egui::vec2(40.0, 0.0), (80.0, 0.0));
+        assert!((pan.0 - 0.0).abs() < 1e-6, "pan = {pan:?}");
+        // The other axis has no slack, so it must not move.
+        assert!((pan.1 - 0.5).abs() < 1e-6);
+
+        // Halfway across the slack is halfway through the framing.
+        let pan = pan_from_delta((0.5, 0.5), egui::vec2(20.0, 0.0), (80.0, 80.0));
+        assert!((pan.0 - 0.25).abs() < 1e-6, "pan = {pan:?}");
+
+        // Dragging far past the edge clamps instead of running away.
+        let pan = pan_from_delta((0.5, 0.5), egui::vec2(-999.0, 999.0), (80.0, 80.0));
+        assert_eq!(pan, (1.0, 0.0));
+    }
+
+    /// A corner drag must be recognised on the handles and not on the cell body.
+    #[test]
+    fn corner_handles_sit_on_the_corners_only() {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(200.0, 120.0));
+        let handles = corner_handles(rect);
+        assert!(handles[0].contains(rect.left_top()));
+        assert!(handles[1].contains(rect.right_top()));
+        assert!(handles[2].contains(rect.right_bottom()));
+        assert!(handles[3].contains(rect.left_bottom()));
+        // The middle of the cell is not a handle: that is the pan/swap area.
+        assert!(!handles.iter().any(|handle| handle.contains(rect.center())));
+    }
 
     /// The border must sit under the cursor, not half a gutter away from it.
     #[test]

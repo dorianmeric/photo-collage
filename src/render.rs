@@ -14,20 +14,7 @@ use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Rgb, RgbI
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::grid::{Layout, Slot};
-
-/// Where inside the source photo the crop window is anchored, as a fraction of the available
-/// slack: `(0.5, 0.5)` is centred, `(0.5, 0.2)` keeps the top of the frame (heads), and so on.
-pub const CROP_ANCHORS: [(f32, f32); 5] = [
-    (0.5, 0.5), // Centre
-    (0.5, 0.2), // Top bias — portraits / heads
-    (0.5, 0.8), // Bottom bias
-    (0.2, 0.5), // Left bias
-    (0.8, 0.5), // Right bias
-];
-
-/// Names for [`CROP_ANCHORS`], in the same order, used for status/log messages.
-pub const CROP_ANCHOR_NAMES: [&str; 5] = ["centre", "top", "bottom", "left", "right"];
+use crate::grid::{Crop, Layout, Slot};
 
 /// One photo/cell pair to render.
 ///
@@ -38,8 +25,8 @@ pub struct TileJob {
     pub photo: PathBuf,
     /// Destination rectangle on the page, in canvas pixels.
     pub slot: Slot,
-    /// Crop anchor from [`CROP_ANCHORS`].
-    pub anchor: (f32, f32),
+    /// Zoom + pan of the photo inside that cell.
+    pub crop: Crop,
 }
 
 /// Result of a full page render: the composited page plus one message per cell that failed.
@@ -75,12 +62,11 @@ pub fn jobs_for(layout: &Layout, photos: &[PathBuf]) -> Vec<TileJob> {
         .enumerate()
         .map(|(slot_index, slot)| {
             let photo = photos[layout.photo_for_slot(slot_index) % photos.len()].clone();
-            let anchor_index =
-                layout.crop.get(slot_index).copied().unwrap_or(0) % CROP_ANCHORS.len();
+            let crop = layout.crop.get(slot_index).copied().unwrap_or_default();
             TileJob {
                 photo,
                 slot: *slot,
-                anchor: CROP_ANCHORS[anchor_index],
+                crop,
             }
         })
         .collect()
@@ -169,39 +155,56 @@ pub fn load_oriented_image(path: &Path) -> Result<DynamicImage, String> {
     Ok(image)
 }
 
-/// Compute normalized `(u0, v0, u1, v1)` crop bounds for a non-stretching crop.
+/// The visible fraction of the image at zoom 1, per axis, before any pan is applied.
 ///
 /// # What it does
-/// Given how wide the photo is versus how wide the cell is, keeps the full extent of the shorter
-/// axis and slides a window of the correct length along the longer axis. The window position is
-/// `anchor` (0 = flush left/top, 0.5 = centred, 1 = flush right/bottom).
-///
-/// The same function feeds the *preview* UVs and the *export* crop, which is what makes the
-/// on-screen result match the saved file.
+/// One axis is always fully visible (span `1.0`); the other is trimmed so the visible region
+/// matches the cell's shape. This is the "fit" crop that [`Crop::zoom`] then divides down.
 ///
 /// # How to use
 /// ```ignore
-/// let (u0, v0, u1, v1) = compute_crop_uv(3.0 / 4.0, slot.w as f32 / slot.h as f32, (0.5, 0.5));
+/// let (u_span, v_span) = crop_spans(3.0 / 2.0, 1.0); // (0.6667, 1.0)
 /// ```
 ///
 /// # Output
-/// UV bounds in `0.0..=1.0`, always non-empty (clamped to a minimum span of 1%).
-pub fn compute_crop_uv(
-    image_aspect: f32,
-    slot_aspect: f32,
-    anchor: (f32, f32),
-) -> (f32, f32, f32, f32) {
+/// `(u_span, v_span)` in `0.01..=1.0` — the fraction of width and height that is visible.
+pub fn crop_spans(image_aspect: f32, slot_aspect: f32) -> (f32, f32) {
     if image_aspect > slot_aspect {
         // Photo is wider than the cell: keep full height, trim the sides.
-        let u_span = (slot_aspect / image_aspect).clamp(0.01, 1.0);
-        let u_min = (1.0 - u_span) * anchor.0.clamp(0.0, 1.0);
-        (u_min, 0.0, u_min + u_span, 1.0)
+        ((slot_aspect / image_aspect).clamp(0.01, 1.0), 1.0)
     } else {
         // Photo is taller than the cell: keep full width, trim top/bottom.
-        let v_span = (image_aspect / slot_aspect).clamp(0.01, 1.0);
-        let v_min = (1.0 - v_span) * anchor.1.clamp(0.0, 1.0);
-        (0.0, v_min, 1.0, v_min + v_span)
+        (1.0, (image_aspect / slot_aspect).clamp(0.01, 1.0))
     }
+}
+
+/// Compute normalized `(u0, v0, u1, v1)` crop bounds for a cell's framing.
+///
+/// # What it does
+/// Starts from the fit crop from [`crop_spans`], divides it by the zoom, then slides the resulting
+/// window within the leftover slack according to the pan (`0.0` = flush top/left, `0.5` = centred,
+/// `1.0` = flush bottom/right). Zoom 1 therefore reproduces the old "fit and centre" behaviour.
+///
+/// The same function feeds the *preview* UVs and the *export* crop, which is what makes the
+/// on-screen framing match the saved file.
+///
+/// # How to use
+/// ```ignore
+/// let crop = Crop { zoom: 2.0, pan: (0.5, 0.5) };
+/// let (u0, v0, u1, v1) = compute_crop_uv(photo_aspect, slot.aspect(), crop);
+/// ```
+///
+/// # Output
+/// UV bounds in `0.0..=1.0`, always non-empty (each span is clamped to a minimum of 1%).
+pub fn compute_crop_uv(image_aspect: f32, slot_aspect: f32, crop: Crop) -> (f32, f32, f32, f32) {
+    let (fit_u, fit_v) = crop_spans(image_aspect, slot_aspect);
+    let zoom = crop.zoom.clamp(1.0, Crop::MAX_ZOOM);
+    let u_span = (fit_u / zoom).clamp(0.01, 1.0);
+    let v_span = (fit_v / zoom).clamp(0.01, 1.0);
+
+    let u_min = (1.0 - u_span) * crop.pan.0.clamp(0.0, 1.0);
+    let v_min = (1.0 - v_span) * crop.pan.1.clamp(0.0, 1.0);
+    (u_min, v_min, u_min + u_span, v_min + v_span)
 }
 
 /// Crop and resample one source photo into its page cell.
@@ -223,7 +226,7 @@ fn render_tile(job: &TileJob) -> Result<(u32, u32, RgbImage), String> {
     let (u0, v0, u1, v1) = compute_crop_uv(
         image_w as f32 / image_h.max(1) as f32,
         job.slot.aspect(),
-        job.anchor,
+        job.crop,
     );
 
     // Pixel coordinates of the crop window. Every `min`/`max` here is there to keep the window
@@ -421,24 +424,60 @@ mod tests {
     #[test]
     fn crop_uv_keeps_the_shorter_axis_whole() {
         // Photo 3:2, cell 1:1 -> trim the sides, keep full height.
-        let (u0, v0, u1, v1) = compute_crop_uv(1.5, 1.0, (0.5, 0.5));
+        let (u0, v0, u1, v1) = compute_crop_uv(1.5, 1.0, Crop::centred());
         assert_eq!((v0, v1), (0.0, 1.0));
         assert!((u1 - u0 - 1.0 / 1.5).abs() < 1e-6);
         assert!((u0 - (1.0 - 1.0 / 1.5) / 2.0).abs() < 1e-6);
     }
 
-    /// A top-biased anchor must put the crop window above the centre of the slack.
+    /// Panning must slide the window within the slack, and only within it.
     #[test]
-    fn top_anchor_sits_above_centre() {
+    fn pan_moves_the_window_within_the_slack() {
         // Photo 1:2 in a 2:1 cell: 25% of the height is visible, so the slack is 0.75.
-        // Anchor 0.2 spends 20% of that slack on the top side -> v0 = 0.15, v1 = 0.40.
-        let (_, v0, _, v1) = compute_crop_uv(0.5, 2.0, (0.5, 0.2));
-        assert!((v0 - 0.15).abs() < 1e-6, "v0 = {v0}");
-        assert!((v1 - 0.40).abs() < 1e-6, "v1 = {v1}");
-        assert!(
-            v0 < 0.5 * (1.0 - 0.25),
-            "should sit above the centred window"
+        let top = Crop {
+            zoom: 1.0,
+            pan: (0.5, 0.0),
+        };
+        let middle = Crop::centred();
+        let bottom = Crop {
+            zoom: 1.0,
+            pan: (0.5, 1.0),
+        };
+
+        let (_, v0, _, v1) = compute_crop_uv(0.5, 2.0, top);
+        assert!((v0 - 0.0).abs() < 1e-6 && (v1 - 0.25).abs() < 1e-6);
+        let (_, v0, _, v1) = compute_crop_uv(0.5, 2.0, middle);
+        assert!((v0 - 0.375).abs() < 1e-6 && (v1 - 0.625).abs() < 1e-6);
+        let (_, v0, _, v1) = compute_crop_uv(0.5, 2.0, bottom);
+        assert!((v0 - 0.75).abs() < 1e-6 && (v1 - 1.0).abs() < 1e-6);
+    }
+
+    /// Zooming must shrink the visible window symmetrically around the chosen pan.
+    #[test]
+    fn zoom_shrinks_the_window() {
+        let (u0, _, u1, _) = compute_crop_uv(1.5, 1.0, Crop::centred());
+        let (zu0, _, zu1, _) = compute_crop_uv(
+            1.5,
+            1.0,
+            Crop {
+                zoom: 2.0,
+                pan: (0.5, 0.5),
+            },
         );
+        // Half the span, still centred on the same image point.
+        assert!(((zu1 - zu0) - (u1 - u0) / 2.0).abs() < 1e-6);
+        assert!(((zu0 + zu1) / 2.0 - (u0 + u1) / 2.0).abs() < 1e-6);
+
+        // At maximum zoom the crop window is still non-empty.
+        let (u0, v0, u1, v1) = compute_crop_uv(
+            1.0,
+            1.0,
+            Crop {
+                zoom: Crop::MAX_ZOOM,
+                pan: (0.0, 0.0),
+            },
+        );
+        assert!(u1 > u0 && v1 > v0);
     }
 
     /// Cropping a small generated image must produce a tile of exactly the slot size.
@@ -458,7 +497,7 @@ mod tests {
                 h: 150,
             }],
             assignment: vec![0],
-            crop: vec![0],
+            crop: vec![Crop::centred()],
             tree: None,
         };
         let jobs = jobs_for(&layout, std::slice::from_ref(&source));

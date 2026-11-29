@@ -171,14 +171,14 @@ fn run_headless(config: &Config) -> ExitCode {
     for (index, slot) in layout.slots.iter().enumerate() {
         // Trace level is for reproducing a specific layout while debugging geometry.
         trace!(
-            "cell {}: x={} y={} w={} h={} photo={} crop={}",
+            "cell {}: x={} y={} w={} h={} photo={} zoom={:.2}",
             index + 1,
             slot.x,
             slot.y,
             slot.w,
             slot.h,
             layout.photo_for_slot(index) + 1,
-            layout.crop.get(index).copied().unwrap_or(0)
+            layout.crop.get(index).map(|crop| crop.zoom).unwrap_or(1.0)
         );
     }
     for divider in layout.dividers((canvas_w, canvas_h), config.margin_px(), config.gutter_px()) {

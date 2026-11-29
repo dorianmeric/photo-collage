@@ -28,8 +28,13 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
   weighted areas, so hero photos get more space. Reproducible with `--seed`.
 - **Aspect-aware matching** — slots and photos are both sorted by aspect ratio and paired, so
   portrait shots land in tall cells and landscape shots in wide ones.
-- **Non-destructive framing** — each photo is centre-cropped to its cell; right-click cycles the
-  focal anchor (centre / top / bottom / left / right) to keep heads in frame.
+- **Frame each photo freely** — click a photo to select it, then drag its four white corner handles
+  to zoom (up to 8×) and drag the photo itself to pan it inside its frame. Only the photo inside the
+  frame changes; the grid never does. Escape cancels a framing gesture mid-drag, and
+  right-click → *Reset framing* puts the photo back to centred.
+- **Remove a photo** — select it and press **Delete** (or right-click → *Delete photo*). That cell is
+  pruned out of the layout and its neighbour takes the space, so the collage becomes one photo
+  smaller without being re-randomised.
 - **Swap by drag-and-drop or click** — drag a photo onto another one to see the swap previewed
   live under the cursor and applied on release; or click two photos in turn. Dropping on empty
   space cancels cleanly.
@@ -205,7 +210,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ## Development
 
 ```bash
-cargo test        # 37 unit tests: geometry, page formats, divider dragging, cropping, CLI validation, logging, saving
+cargo test        # 45 unit tests: geometry, framing, deletion, page formats, divider dragging, CLI validation, saving
 cargo clippy      # clean
 cargo fmt
 ```
@@ -216,7 +221,11 @@ single `Layout::swap` call.
 
 ## Notes and limitations
 
-- Cropping is centre-anchored (or one of five fixed anchors); there is no per-photo zoom.
+- Cropping is free-form but limited to zoom + pan: no rotation and no aspect override. Zoom is
+  capped at 8× (beyond that source pixels look soft on paper).
+- Framing belongs to the *cell*, not the photo: swapping two photos keeps each cell's framing.
+- Gestures, in one place: drag a cell = swap (pan when that cell is selected), drag a border =
+  resize, drag a corner handle of the selected cell = zoom, Delete = remove the selected photo.
 - Changing paper settings (format, orientation, margin, gap, PPI) or rerolling the grid discards
   manual swaps *and* manual border resizes.
 - A dragged border can shrink a side to 8% of its split but no further, so a grid can't be
