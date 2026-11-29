@@ -3680,7 +3680,7 @@ mod tests {
             layout,
             format: PageFormat::A4,
             orientation: Orientation::Portrait,
-            margin_mm: 10.0,
+            margin_mm: 4.0,
             gap_mm: 4.0,
             dpi: 300,
             seed: None,

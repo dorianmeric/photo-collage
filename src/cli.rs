@@ -135,7 +135,7 @@ pub struct Args {
     pub orientation: OrientationArg,
 
     /// White page margin in millimetres; must leave a printable area.
-    #[arg(long, value_name = "MM", default_value_t = 10.0, value_parser = parse_margin_mm)]
+    #[arg(long, value_name = "MM", default_value_t = 4.0, value_parser = parse_margin_mm)]
     pub margin_mm: f32,
 
     /// Gap between photos in millimetres (0-20).
@@ -285,7 +285,7 @@ impl Config {
                 page.format.label()
             ))
             .with_hint(format!(
-                "use a margin below {:.0} mm (default is 10)",
+                "use a margin below {:.0} mm (default is 4)",
                 short_side / 2.0 - 1.0
             )));
         }
@@ -482,7 +482,7 @@ mod tests {
     fn defaults_are_print_quality() {
         let config = Config::try_from_args(&parse(&["app"])).unwrap();
         assert_eq!(config.orientation, Orientation::Portrait);
-        assert_eq!(config.margin_mm, 10.0);
+        assert_eq!(config.margin_mm, 4.0);
         assert_eq!(config.gap_mm, 4.0);
         assert_eq!(config.dpi, 300);
         assert_eq!(config.canvas_px(), (2480, 3508));

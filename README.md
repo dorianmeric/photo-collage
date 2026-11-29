@@ -132,7 +132,7 @@ Options:
       --export                 Render and save immediately instead of opening a window
       --format <FORMAT>        a4 | letter | 16x9 | square          [default: a4]
   -O, --orientation <O>        portrait | landscape            [default: portrait]
-      --margin-mm <MM>         White page margin in millimetres; must leave a printable area [default: 10]
+      --margin-mm <MM>         White page margin in millimetres; must leave a printable area [default: 4]
       --gap-mm <MM>            Gap between photos in millimetres  [default: 4]
       --dpi <DPI>              Print resolution, 72-1200        [default: 300]
   -s, --seed <N>               Seed for the randomised layout
