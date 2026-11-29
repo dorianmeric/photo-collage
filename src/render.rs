@@ -14,7 +14,7 @@ use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Rgb, RgbI
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::grid::{Crop, Layout, Slot};
+use crate::grid::{Crop, Layout, Rotation, Slot};
 
 /// Colour of the page behind the photos: what shows through the gutters and the margins.
 ///
@@ -74,6 +74,36 @@ pub struct TileJob {
     pub slot: Slot,
     /// Zoom + pan of the photo inside that cell.
     pub crop: Crop,
+    /// How far the *photo* has been turned clockwise (it keeps this across layouts).
+    pub rotation: Rotation,
+}
+
+/// A photo as the renderer needs it: the file on disk and how far it has been turned.
+///
+/// The GUI keeps one of these per loaded photo, which is what makes a rotation outlive the grid it
+/// was made in. [`From<PathBuf>`] gives an upright photo, which is what the headless `--export` path
+/// uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhotoRef {
+    /// Source file on disk.
+    pub path: PathBuf,
+    /// Clockwise quarter turns applied to the photo before it is cropped.
+    pub rotation: Rotation,
+}
+
+impl From<PathBuf> for PhotoRef {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            rotation: Rotation::UPRIGHT,
+        }
+    }
+}
+
+impl From<&PathBuf> for PhotoRef {
+    fn from(path: &PathBuf) -> Self {
+        Self::from(path.clone())
+    }
 }
 
 /// Result of a full page render: the composited page plus one message per cell that failed.
@@ -89,18 +119,18 @@ pub struct RenderOutcome {
 /// Build the render jobs for a layout.
 ///
 /// # What it does
-/// Flattens `layout` + `photos` into a plain list of [`TileJob`]s: cell rectangle, source file and
-/// crop anchor per cell.
+/// Flattens `layout` + `photos` into a plain list of [`TileJob`]s: cell rectangle, source file, the
+/// cell's crop anchor and the photo's rotation.
 ///
 /// # How to use
 /// ```ignore
-/// let jobs = jobs_for(&layout, &photo_paths);
+/// let jobs = jobs_for(&layout, &photos);
 /// let outcome = render_collage(&jobs, (2480, 3508), |done, total| { /* progress */ });
 /// ```
 ///
 /// # Output
 /// One job per slot (empty when there are no photos, in which case nothing should be rendered).
-pub fn jobs_for(layout: &Layout, photos: &[PathBuf]) -> Vec<TileJob> {
+pub fn jobs_for(layout: &Layout, photos: &[PhotoRef]) -> Vec<TileJob> {
     if photos.is_empty() {
         return Vec::new();
     }
@@ -109,12 +139,13 @@ pub fn jobs_for(layout: &Layout, photos: &[PathBuf]) -> Vec<TileJob> {
         .iter()
         .enumerate()
         .map(|(slot_index, slot)| {
-            let photo = photos[layout.photo_for_slot(slot_index) % photos.len()].clone();
+            let photo = &photos[layout.photo_for_slot(slot_index) % photos.len()];
             let crop = layout.crop.get(slot_index).copied().unwrap_or_default();
             TileJob {
-                photo,
+                photo: photo.path.clone(),
                 slot: *slot,
                 crop,
+                rotation: photo.rotation,
             }
         })
         .collect()
@@ -286,7 +317,7 @@ pub fn oriented_aspect(aspect: f32, quarter_turns: u8) -> f32 {
 ///
 /// # How to use
 /// ```ignore
-/// let quad = crop_uv_quad(photo.aspect, slot.aspect(), crop);
+/// let quad = crop_uv_quad(photo.aspect, slot.aspect(), crop, rotation);
 /// // quad[0] = top-left, [1] = top-right, [2] = bottom-right, [3] = bottom-left
 /// ```
 ///
@@ -297,13 +328,18 @@ pub fn oriented_aspect(aspect: f32, quarter_turns: u8) -> f32 {
 /// For a clockwise turn the mapping is `u' = 1 - v, v' = u`; inverting it gives the source
 /// coordinates used below. The exporter produces the same pixels by rotating the image first and
 /// then cropping with [`compute_crop_uv`].
-pub fn crop_uv_quad(image_aspect: f32, slot_aspect: f32, crop: Crop) -> [(f32, f32); 4] {
+pub fn crop_uv_quad(
+    image_aspect: f32,
+    slot_aspect: f32,
+    crop: Crop,
+    rotation: Rotation,
+) -> [(f32, f32); 4] {
     let (u0, v0, u1, v1) = compute_crop_uv(
-        oriented_aspect(image_aspect, crop.quarter_turns),
+        oriented_aspect(image_aspect, rotation.quarter_turns()),
         slot_aspect,
         crop,
     );
-    match crop.quarter_turns % 4 {
+    match rotation.quarter_turns() % 4 {
         // Upright: the crop window is already in source coordinates.
         0 => [(u0, v0), (u1, v0), (u1, v1), (u0, v1)],
         // 90° clockwise: the source's top edge becomes the right edge.
@@ -330,20 +366,20 @@ pub fn crop_uv_quad(image_aspect: f32, slot_aspect: f32, crop: Crop) -> [(f32, f
     }
 }
 
-/// Rotate a decoded image by its crop's quarter turns.
+/// Rotate a decoded image by a photo's quarter turns.
 ///
 /// # What it does
-/// Wraps the four `image` rotation helpers so the exporter can honour [`Crop::quarter_turns`] with
-/// one call. Rotating the *decoded* image (rather than the crop) keeps the pixel maths simple: the
-/// crop then runs exactly as it does for an upright photo.
+/// Wraps the four `image` rotation helpers so the exporter can honour [`Rotation`] with one call.
+/// Rotating the *decoded* image (rather than the crop) keeps the pixel maths simple: the crop then
+/// runs exactly as it does for an upright photo.
 ///
 /// # How to use
 /// Internal helper for [`render_tile`].
 ///
 /// # Output
 /// The rotated image; the input is returned unchanged for 0 turns.
-fn rotate_image(image: DynamicImage, quarter_turns: u8) -> DynamicImage {
-    match quarter_turns % 4 {
+fn rotate_image(image: DynamicImage, rotation: Rotation) -> DynamicImage {
+    match rotation.quarter_turns() % 4 {
         1 => image.rotate90(),
         2 => image.rotate180(),
         3 => image.rotate270(),
@@ -365,7 +401,7 @@ fn rotate_image(image: DynamicImage, quarter_turns: u8) -> DynamicImage {
 /// `(x, y, tile)` — the cell's top-left corner in canvas pixels plus the finished tile — or a
 /// reason string when the file could not be read.
 fn render_tile(job: &TileJob) -> Result<(u32, u32, RgbImage), String> {
-    let image = rotate_image(load_oriented_image(&job.photo)?, job.crop.quarter_turns);
+    let image = rotate_image(load_oriented_image(&job.photo)?, job.rotation);
     let (image_w, image_h) = image.dimensions();
     let (u0, v0, u1, v1) = compute_crop_uv(
         image_w as f32 / image_h.max(1) as f32,
@@ -583,13 +619,11 @@ mod tests {
         let top = Crop {
             zoom: 1.0,
             pan: (0.5, 0.0),
-            quarter_turns: 0,
         };
         let middle = Crop::centred();
         let bottom = Crop {
             zoom: 1.0,
             pan: (0.5, 1.0),
-            quarter_turns: 0,
         };
 
         let (_, v0, _, v1) = compute_crop_uv(0.5, 2.0, top);
@@ -610,7 +644,6 @@ mod tests {
             Crop {
                 zoom: 2.0,
                 pan: (0.5, 0.5),
-                quarter_turns: 0,
             },
         );
         // Half the span, still centred on the same image point.
@@ -624,7 +657,6 @@ mod tests {
             Crop {
                 zoom: Crop::MAX_ZOOM,
                 pan: (0.0, 0.0),
-                quarter_turns: 0,
             },
         );
         assert!(u1 > u0 && v1 > v0);
@@ -650,7 +682,7 @@ mod tests {
             crop: vec![Crop::centred()],
             tree: None,
         };
-        let jobs = jobs_for(&layout, std::slice::from_ref(&source));
+        let jobs = jobs_for(&layout, std::slice::from_ref(&PhotoRef::from(&source)));
         let outcome = render_collage(&jobs, (300, 300), PageBorder::White, |_, _| {});
 
         assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
@@ -682,7 +714,7 @@ mod tests {
             crop: vec![Crop::centred()],
             tree: None,
         };
-        let jobs = jobs_for(&layout, std::slice::from_ref(&source));
+        let jobs = jobs_for(&layout, std::slice::from_ref(&PhotoRef::from(&source)));
 
         for border in PageBorder::ALL {
             let outcome = render_collage(&jobs, (200, 200), border, |_, _| {});
@@ -754,19 +786,12 @@ mod tests {
     fn crop_uv_quad_follows_the_rotation() {
         // A square photo in a square cell: the whole image is visible, so the UVs are the corners.
         let crop = Crop::centred();
-        let upright = crop_uv_quad(1.0, 1.0, crop);
+        let upright = crop_uv_quad(1.0, 1.0, crop, Rotation::UPRIGHT);
         assert!((upright[0].0 - 0.0).abs() < 1e-6 && (upright[0].1 - 0.0).abs() < 1e-6);
         assert!((upright[2].0 - 1.0).abs() < 1e-6 && (upright[2].1 - 1.0).abs() < 1e-6);
 
         // 90° clockwise: the cell's top-left shows the source's bottom-left.
-        let once = crop_uv_quad(
-            1.0,
-            1.0,
-            Crop {
-                quarter_turns: 1,
-                ..crop
-            },
-        );
+        let once = crop_uv_quad(1.0, 1.0, crop, Rotation::UPRIGHT.cw());
         assert!(
             (once[0].0 - 0.0).abs() < 1e-6 && (once[0].1 - 1.0).abs() < 1e-6,
             "{once:?}"
@@ -777,28 +802,14 @@ mod tests {
         );
 
         // 180°: the cell's top-left shows the source's bottom-right.
-        let twice = crop_uv_quad(
-            1.0,
-            1.0,
-            Crop {
-                quarter_turns: 2,
-                ..crop
-            },
-        );
+        let twice = crop_uv_quad(1.0, 1.0, crop, Rotation::UPRIGHT.cw().cw());
         assert!(
             (twice[0].0 - 1.0).abs() < 1e-6 && (twice[0].1 - 1.0).abs() < 1e-6,
             "{twice:?}"
         );
 
         // 270°: the cell's top-left shows the source's top-right.
-        let thrice = crop_uv_quad(
-            1.0,
-            1.0,
-            Crop {
-                quarter_turns: 3,
-                ..crop
-            },
-        );
+        let thrice = crop_uv_quad(1.0, 1.0, crop, Rotation::UPRIGHT.cw().cw().cw());
         assert!(
             (thrice[0].0 - 1.0).abs() < 1e-6 && (thrice[0].1 - 0.0).abs() < 1e-6,
             "{thrice:?}"
@@ -832,13 +843,16 @@ mod tests {
                 h: 200,
             }],
             assignment: vec![0],
-            crop: vec![Crop {
-                quarter_turns: 1,
-                ..Crop::centred()
-            }],
+            crop: vec![Crop::centred()],
             tree: None,
         };
-        let jobs = jobs_for(&layout, std::slice::from_ref(&source));
+        let jobs = jobs_for(
+            &layout,
+            &[PhotoRef {
+                path: source.clone(),
+                rotation: Rotation::UPRIGHT.cw(),
+            }],
+        );
         let outcome = render_collage(&jobs, (200, 200), PageBorder::White, |_, _| {});
         assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
 

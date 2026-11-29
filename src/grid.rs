@@ -428,33 +428,77 @@ pub struct Divider {
     pub ratio: f32,
 }
 
+/// How far a photo has been turned clockwise, in quarter turns.
+///
+/// Rotation belongs to the *photo*, not to the cell it happens to occupy: a photo that has been
+/// turned stays turned when the grid is re-rolled, when the page is resized, and when the photo is
+/// swapped into another cell. Zoom and pan are the opposite — they belong to the cell (see [`Crop`]),
+/// so swapping two photos keeps each cell's framing.
+///
+/// # How to use
+/// ```ignore
+/// let mut rotation = Rotation::UPRIGHT;
+/// rotation = rotation.cw();
+/// assert_eq!(rotation.degrees(), 90);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rotation(u8);
+
+impl Rotation {
+    /// Upright, as the camera (or its EXIF tag) left it.
+    pub const UPRIGHT: Self = Self(0);
+
+    /// Turn a further 90° clockwise, wrapping back to upright after four turns.
+    ///
+    /// # Output
+    /// The new rotation; four calls always return to [`Rotation::UPRIGHT`].
+    pub fn cw(self) -> Self {
+        Self((self.0 + 1) % 4)
+    }
+
+    /// The number of quarter turns, `0..=3` — what [`crate::render`] needs to swap the source axes.
+    pub fn quarter_turns(self) -> u8 {
+        self.0
+    }
+
+    /// Clockwise angle in degrees: `0`, `90`, `180` or `270`.
+    pub fn degrees(self) -> u32 {
+        self.0 as u32 * 90
+    }
+
+    /// `true` when the photo has not been turned.
+    pub fn is_upright(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// How a photo is framed inside its cell: which part of the image is visible.
 ///
 /// Zoom 1 means "the whole frame fits" (one axis is cropped to match the cell's shape); zoom 2 shows
 /// half as much in each direction. `pan` is where the visible window sits in the leftover slack on
 /// each axis: `0.0` = flush top/left, `0.5` = centred, `1.0` = flush bottom/right. On an axis with no
-/// slack (zoom 1 on the fitting axis) `pan` has no visible effect. `quarter_turns` rotates the photo
-/// clockwise in 90° steps, so a portrait shot can fill a landscape cell without a letterbox.
+/// slack (zoom 1 on the fitting axis) `pan` has no visible effect.
+///
+/// Framing is a property of the *cell*: swapping two photos keeps each cell's zoom and pan, so the
+/// collage does not jump around. Rotation is deliberately not here — see [`Rotation`], which travels
+/// with the photo instead.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crop {
     /// 1.0 = fit, larger = zoomed in. Kept inside `1.0..=Crop::MAX_ZOOM`.
     pub zoom: f32,
     /// Window position within the slack, per axis (`x` = horizontal, `y` = vertical).
     pub pan: (f32, f32),
-    /// Clockwise quarter turns applied to the photo (`0..=3`; four wraps back to upright).
-    pub quarter_turns: u8,
 }
 
 impl Crop {
     /// How far in the user may zoom. Beyond ~8× the source pixels are visibly soft on paper.
     pub const MAX_ZOOM: f32 = 8.0;
 
-    /// Centred, un-zoomed, upright framing.
+    /// Centred, un-zoomed framing.
     pub fn centred() -> Self {
         Self {
             zoom: 1.0,
             pan: (0.5, 0.5),
-            quarter_turns: 0,
         }
     }
 
@@ -464,22 +508,6 @@ impl Crop {
     /// `crop.set_zoom(2.0)` shows a quarter of the previously visible area.
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(1.0, Self::MAX_ZOOM);
-    }
-
-    /// Turn the photo 90° clockwise, wrapping after four turns.
-    ///
-    /// # How to use
-    /// ```ignore
-    /// let mut crop = Crop::centred();
-    /// crop.rotate_cw();
-    /// assert_eq!(crop.quarter_turns, 1);
-    /// ```
-    ///
-    /// # Output
-    /// The same zoom and pan with `quarter_turns` advanced by one (mod 4). The renderer swaps the
-    /// source's axes, so a landscape photo then fills a portrait cell.
-    pub fn rotate_cw(&mut self) {
-        self.quarter_turns = (self.quarter_turns + 1) % 4;
     }
 }
 
@@ -537,7 +565,7 @@ impl Layout {
     /// Reset a cell's framing to centred and un-zoomed.
     ///
     /// # How to use
-    /// The "Reset framing" item in a cell's context menu.
+    /// The "Reset zoom & pan" item in a cell's context menu.
     pub fn reset_crop(&mut self, slot: usize) {
         if let Some(crop) = self.crop.get_mut(slot) {
             *crop = Crop::centred();
@@ -1626,16 +1654,16 @@ mod tests {
 
     /// Rotating must step through four quarter turns and wrap back to upright.
     #[test]
-    fn rotate_cw_wraps_after_four_turns() {
-        let mut crop = Crop::centred();
-        assert_eq!(crop.quarter_turns, 0);
-        for expected in [1, 2, 3, 0] {
-            crop.rotate_cw();
-            assert_eq!(crop.quarter_turns, expected);
-            // Zoom and pan survive a rotation.
-            assert!((crop.zoom - 1.0).abs() < 1e-6);
-            assert_eq!(crop.pan, (0.5, 0.5));
+    fn rotation_wraps_after_four_turns() {
+        let mut rotation = Rotation::UPRIGHT;
+        assert!(rotation.is_upright());
+        assert_eq!(rotation.degrees(), 0);
+        for (turns, degrees) in [(1, 90), (2, 180), (3, 270), (0, 0)] {
+            rotation = rotation.cw();
+            assert_eq!(rotation.quarter_turns(), turns);
+            assert_eq!(rotation.degrees(), degrees);
         }
+        assert_eq!(rotation, Rotation::UPRIGHT);
     }
 
     /// Right-click cycling test replaced by the free framing API: reset must centre the cell.

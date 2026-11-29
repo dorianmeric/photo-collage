@@ -230,8 +230,11 @@ fn run_headless(config: &Config) -> ExitCode {
     }
 
     // 3. Render in parallel, logging every few cells so a long run looks alive.
+    // Headless runs have no GUI state, so every photo is upright (`--export` has no rotation flag).
     let started = std::time::Instant::now();
-    let jobs = render::jobs_for(&layout, &usable_photos);
+    let photo_refs: Vec<render::PhotoRef> =
+        usable_photos.iter().map(render::PhotoRef::from).collect();
+    let jobs = render::jobs_for(&layout, &photo_refs);
     let outcome =
         render::render_collage(&jobs, (canvas_w, canvas_h), config.border, |done, total| {
             if done == total || done % 4 == 0 {

@@ -99,7 +99,12 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
   out; ~180 px along that diagonal doubles the zoom. The **↻** button turns the photo 90° clockwise
   on each press (four presses bring it back upright), so a portrait shot can fill a landscape cell
   without a letterbox. Only the picture inside the cell changes; the grid never does. Escape cancels
-  a gesture mid-drag, and right-click → *Reset framing* puts the photo back to centred and upright.
+  a gesture mid-drag, and right-click → *Reset zoom & pan* puts the framing back to centred and 1×
+  (the photo's rotation is untouched — that belongs to the photo).
+- **Rotation sticks to the photo, not to the cell** — a photo you turned stays turned: press *New
+  Layout*, drag the page edges, delete a neighbour or swap the photo into another cell, and it is
+  still sideways. Zoom and pan work the other way round — they belong to the cell, so swapping two
+  photos keeps each cell's framing exactly where you left it.
 - **Remove a photo** — select it and press **Delete** (or right-click → *Delete photo*). That cell is
   pruned out of the layout and its neighbour takes the space, so the collage becomes one photo
   smaller without being re-randomised.
@@ -182,10 +187,11 @@ photo-collage photos/*.jpg
    the result), the **magnifier** zooms (drag up or right = closer, down or left = further), the
    **four-way arrow** moves the photo inside its frame, and the **circular arrow** turns it 90°
    clockwise on each click. The status bar names the result; releasing locks it in and Escape
-   cancels.
+   cancels. A rotation belongs to the photo, so it is still there after *New Layout*, a page
+   resize or a move to another cell.
 3. Prefer clicking to swap? Click one photo, then another; click the same one again to clear.
-4. **Right-click** a photo for *Reset framing* and *Delete photo*; **Delete** on the keyboard removes
-   the selected photo.
+4. **Right-click** a photo for *Reset zoom & pan* and *Delete photo*; **Delete** on the keyboard
+   removes the selected photo.
 5. **Resize a border** — hover the gap between two photos: it turns light blue and the cursor becomes a
    resize arrow. Drag it to move that border; the photos on both sides and the rest of the grid
    re-flow while you hold the button, and the new geometry is locked in when you release.
@@ -353,7 +359,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ## Development
 
 ```bash
-cargo test        # 70 unit tests: geometry, framing, rotation, deletion, borders, page edges, export naming, icon strip, drop zone, page formats, saving
+cargo test        # 71 unit tests: geometry, framing, rotation, deletion, borders, page edges, export naming, icon strip, drop zone, page formats, saving
 cargo clippy      # clean
 cargo fmt
 ```
@@ -366,16 +372,18 @@ single `Layout::swap` call.
 
 - Cropping is free-form but limited to zoom, pan and quarter turns: no aspect override. Zoom is
   capped at 8× (beyond that source pixels look soft on paper).
-- Framing belongs to the *cell*, not the photo: swapping two photos keeps each cell's framing.
+- Framing (zoom and pan) belongs to the *cell*: swapping two photos keeps each cell's framing.
+  Rotation is different — it belongs to the *photo*, so it survives re-rolling the grid, resizing
+  the page and moving the photo to another cell.
 - Dropped folders are scanned one level deep for images; dropping while a load/export is running is
   refused with a message, so drop again once it finishes.
 - Gestures, in one place: hover a photo and press its **⇄** button to swap, its **magnifier** to zoom,
   its **four-way arrow** to move the photo inside its frame or its **circular arrow** to turn it 90°;
   drag a border to resize the grid, drag the outer edge of the paper to resize the sheet; click to
   select; Delete to remove. Dragging on a photo body does nothing, by design.
-- Rotation is per cell and stays with the cell, like zoom and pan: swapping photos keeps each cell's
-  framing. It is a GUI-only gesture — `--export` has no rotation flag, so scripted exports use
-  upright photos.
+- Rotation is a property of the photo and is stored with it until you re-pick the files: reloading
+  the photo set (or restarting the app) starts upright again. It is a GUI-only gesture — `--export`
+  has no rotation flag, so scripted exports use upright photos.
 - Free-form page sizes are a GUI gesture too: there is no `--page-size` flag yet, so a scripted
   export uses one of the seven presets. Drag a page edge, export, and the millimetre size is logged
   if you want to reproduce the ratio by hand.

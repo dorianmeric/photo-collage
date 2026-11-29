@@ -7,6 +7,9 @@
 //! * A drag does not touch the layout until the mouse button is released. While the finger is
 //!   down, [`CollageApp::preview_photo_index`] *pretends* the swap already happened, which is what
 //!   gives the "see the result before you commit" behaviour.
+//! * Anything the user applies to a *photo* lives on the photo ([`PhotoItem`]): today that is the
+//!   rotation, which is why it survives New Layout, page resizes and swaps. Anything applied to a
+//!   *cell* lives in [`grid::Layout`] (`crop`): zoom and pan, so a swap keeps each cell's framing.
 //! * Everything the user might need to know ends up in three places: the status bar (one line +
 //!   hint), the activity log panel (full history) and stderr (when `-v` is passed).
 
@@ -24,6 +27,7 @@ use rayon::prelude::*;
 use crate::cli::Config;
 use crate::grid::{
     self, Axis, Crop, Divider, Layout, MAX_DPI, MIN_DPI, Orientation, Page, PageEdge, PageFormat,
+    Rotation,
 };
 use crate::logging::{self, Entry, LogStore};
 use crate::render::{self, PageBorder};
@@ -92,12 +96,16 @@ const PREVIEW_MAX_EDGE: u32 = 1200;
 /// 600 ppi, and the tiles roughly double that while rendering.
 const WARN_DPI: u32 = 600;
 
-/// One photo as the GUI knows it: where it came from, its preview texture and its shape.
+/// One photo as the GUI knows it: where it came from, its preview texture, its shape and how far the
+/// user has turned it.
 struct PhotoItem {
     path: PathBuf,
     texture: egui::TextureHandle,
     /// width / height of the *oriented* image, used for aspect matching and the preview crop.
     aspect: f32,
+    /// Clockwise quarter turns applied in the preview and the export. Lives here, on the photo,
+    /// rather than on the cell: re-rolling the grid or moving the photo keeps its orientation.
+    rotation: Rotation,
 }
 
 /// A drag in progress: which cell was grabbed, and which cell is currently underneath the cursor.
@@ -666,9 +674,17 @@ impl CollageApp {
         grid::mm_to_px(self.gap_mm, self.dpi)
     }
 
-    /// Paths of the loaded photos, in load order (the indexing the layout refers to).
-    fn photo_paths(&self) -> Vec<PathBuf> {
-        self.photos.iter().map(|photo| photo.path.clone()).collect()
+    /// Paths of the loaded photos plus their rotations, in load order (the indexing the layout
+    /// refers to). Rotation travels with the photo, so the exporter sees the same angle as the
+    /// preview.
+    fn photo_refs(&self) -> Vec<render::PhotoRef> {
+        self.photos
+            .iter()
+            .map(|photo| render::PhotoRef {
+                path: photo.path.clone(),
+                rotation: photo.rotation,
+            })
+            .collect()
     }
 
     /// Which photo to draw in a cell, *including* the uncommitted drag preview.
@@ -955,7 +971,7 @@ impl CollageApp {
     /// # Output
     /// Sets `self.job` to an exporting job; completion updates the status bar and the log.
     fn spawn_export(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let jobs = render::jobs_for(&self.layout, &self.photo_paths());
+        let jobs = render::jobs_for(&self.layout, &self.photo_refs());
         let total = jobs.len();
         let canvas = self.canvas_px();
         let dpi = self.dpi;
@@ -1154,6 +1170,9 @@ impl CollageApp {
                 path,
                 texture,
                 aspect,
+                // Freshly loaded: the EXIF orientation is already baked into `aspect`, so the photo
+                // starts upright. Any later turn is the user's and travels with the photo.
+                rotation: Rotation::UPRIGHT,
             },
         ));
     }
@@ -1496,10 +1515,11 @@ impl CollageApp {
     ///
     /// # What it does
     /// Discards any zoom/pan the user applied to that cell, which is the "undo my framing fiddling"
-    /// action available from the cell context menu.
+    /// action available from the cell context menu. The photo's rotation is left alone: it belongs to
+    /// the photo, not to the cell, so straightening a photo is the ↻ button's job (three more presses).
     ///
     /// # How to use
-    /// Called by the "Reset framing" menu item in [`Self::handle_slot_interactions`].
+    /// Called by the "Reset zoom & pan" menu item in [`Self::handle_slot_interactions`].
     ///
     /// # Output
     /// Updates `layout.crop[slot]` and reports it in the status bar.
@@ -1510,7 +1530,7 @@ impl CollageApp {
         self.layout.reset_crop(slot);
         debug!("cell {} framing reset", slot + 1);
         self.status = Status::info(format!(
-            "Cell {} is back to a centred, un-zoomed framing.",
+            "Cell {} is back to a centred, un-zoomed framing (its rotation is unchanged).",
             slot + 1
         ));
     }
@@ -2267,7 +2287,7 @@ impl CollageApp {
                 painter,
                 photo.texture.id(),
                 *slot_rect,
-                render::crop_uv_quad(photo.aspect, slot.aspect(), crop),
+                render::crop_uv_quad(photo.aspect, slot.aspect(), crop, photo.rotation),
             );
         }
 
@@ -2826,7 +2846,13 @@ impl CollageApp {
             response.context_menu(|ui| {
                 ui.label(egui::RichText::new(format!("Cell {}", index + 1)).strong());
                 ui.separator();
-                if ui.button("Reset framing").clicked() {
+                if ui
+                    .button("Reset zoom & pan")
+                    .on_hover_text(
+                        "Centre and un-zoom the photo in this cell (its rotation is kept)",
+                    )
+                    .clicked()
+                {
                     self.reset_crop(index);
                     ui.close();
                 }
@@ -2975,32 +3001,45 @@ impl CollageApp {
     /// Turn the photo in a cell 90° clockwise.
     ///
     /// # What it does
-    /// Advances the cell's [`Crop::quarter_turns`] by one (wrapping at four), so the photo is drawn
-    /// sideways. Only the framing changes: the cell rectangle, the photo's position in the collage
-    /// and the zoom/pan are all untouched, so the grid never reflows.
+    /// Advances the *photo's* rotation by one quarter turn (wrapping at four), so it is drawn
+    /// sideways. Rotation is stored on the photo rather than on the cell, which is what makes it
+    /// survive everything else that happens to the collage: re-rolling the grid, resizing the page,
+    /// swapping the photo into another cell, deleting a neighbour. Zoom and pan stay with the cell,
+    /// so the grid never re-flows just because a photo was turned.
     ///
     /// # How to use
     /// Called from [`Self::handle_slot_interactions`] when the rotate icon is pressed. Each press
     /// turns once, so four presses return the photo to upright.
     ///
     /// # Output
-    /// Updates `layout.crop[slot]`, selects the cell, and reports the new angle in the status bar.
+    /// Updates the photo's [`Rotation`], selects the cell, and reports the new angle in the status bar.
     fn rotate_photo(&mut self, slot: usize) {
-        let Some(crop) = self.layout.crop.get(slot).copied() else {
+        let Some(&photo_index) = self.layout.assignment.get(slot) else {
             return;
         };
-        let mut rotated = crop;
-        rotated.rotate_cw();
-        self.layout.set_crop(slot, rotated);
+        let Some(photo) = self.photos.get_mut(photo_index) else {
+            return;
+        };
+        photo.rotation = photo.rotation.cw();
+        let rotation = photo.rotation;
+        let name = photo
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("photo {}", photo_index + 1));
         self.selection = Some(slot);
 
-        let degrees = rotated.quarter_turns as u32 * 90;
-        info!("cell {} rotated to {degrees}° clockwise", slot + 1);
-        self.status = if rotated.quarter_turns == 0 {
+        let degrees = rotation.degrees();
+        info!(
+            "photo {} ({name}) rotated to {degrees}° clockwise; the angle stays with the photo",
+            photo_index + 1
+        );
+        self.status = if rotation.is_upright() {
             Status::info(format!("Cell {} is upright again.", slot + 1))
         } else {
-            Status::info(format!("Cell {} rotated {degrees}° clockwise.", slot + 1))
-                .with_hint("Press the rotate button again to keep turning.")
+            Status::info(format!("Cell {} rotated {degrees}° clockwise.", slot + 1)).with_hint(
+                "The angle belongs to the photo: it survives New Layout, page resizes and moves.",
+            )
         };
     }
 
@@ -3106,7 +3145,7 @@ impl CollageApp {
                 crop.pan.1
             );
             self.status = Status::info(format!(
-                "Cell {} framing: {:.1}× zoom (right-click → Reset framing to undo).",
+                "Cell {} framing: {:.1}× zoom (right-click → Reset zoom & pan to undo).",
                 slot + 1,
                 crop.zoom
             ));
@@ -4093,6 +4132,7 @@ mod tests {
                     path: PathBuf::from(format!("photo-{index}.jpg")),
                     texture: ctx.load_texture(format!("t{index}"), image, Default::default()),
                     aspect: 1.0,
+                    rotation: Rotation::UPRIGHT,
                 }
             })
             .collect();
@@ -4178,6 +4218,49 @@ mod tests {
         }
     }
 
+    /// Rotation belongs to the photo, so it must survive a re-roll, a swap and a page resize.
+    #[test]
+    fn rotation_follows_the_photo_not_the_cell() {
+        let (_ctx, mut app) = test_app(6);
+
+        // Turn the photo in cell 0 twice: it is upside down now.
+        app.rotate_photo(0);
+        app.rotate_photo(0);
+        let photo = app.layout.assignment[0];
+        assert_eq!(app.photos[photo].rotation.quarter_turns(), 2);
+
+        // Re-rolling the grid puts photos in new cells, but the angle stays with the photo...
+        app.regenerate_layout();
+        let slot = app
+            .layout
+            .assignment
+            .iter()
+            .position(|&candidate| candidate == photo)
+            .expect("the photo is still in the collage");
+        assert_eq!(app.photos[photo].rotation.quarter_turns(), 2);
+        // ...while zoom and pan start fresh, because they belong to the cell.
+        assert_eq!(app.layout.crop[slot], Crop::centred());
+
+        // Swapping two photos leaves the angle on the photo, not on either cell.
+        let neighbour_slot = (slot + 1) % app.layout.len();
+        let neighbour = app.layout.assignment[neighbour_slot];
+        app.layout.swap(slot, neighbour_slot);
+        assert_eq!(app.layout.assignment[neighbour_slot], photo);
+        assert_eq!(app.photos[photo].rotation.quarter_turns(), 2);
+        assert!(app.photos[neighbour].rotation.is_upright());
+
+        // Resizing the page re-flows the grid and leaves the rotation alone.
+        app.free_form = Some((260.0, 297.0));
+        app.layout
+            .reflow(app.canvas_px(), app.margin_px(), app.gutter_px());
+        assert_eq!(app.photos[photo].rotation.quarter_turns(), 2);
+
+        // Two more presses (four in total) bring the photo back upright.
+        app.rotate_photo(neighbour_slot);
+        app.rotate_photo(neighbour_slot);
+        assert!(app.photos[photo].rotation.is_upright());
+    }
+
     /// The last remaining photo must not be deletable.
     #[test]
     fn deleting_the_last_photo_is_refused() {
@@ -4259,6 +4342,7 @@ mod tests {
                     path: PathBuf::from(format!("dropped-{index}.jpg")),
                     texture,
                     aspect: 1.0,
+                    rotation: Rotation::UPRIGHT,
                 },
             ));
         }
