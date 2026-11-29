@@ -426,6 +426,77 @@ impl Layout {
         Some(removed_photo)
     }
 
+    /// Grow the layout by `count` cells, splitting the biggest cell each time.
+    ///
+    /// # What it does
+    /// This is how dropped photos join an existing collage: the largest cell is cut in half along
+    /// its longer side, the existing photo keeps the first half and the new photo takes the second.
+    /// Repeating for every new photo keeps the growth local and deterministic — existing cells keep
+    /// their photos and framing, they just shrink a little as the space is shared out.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// // after appending the new photos to the app's photo list:
+    /// layout.add_cells(3, canvas, margin_px, gutter_px);
+    /// layout.reflow(canvas, margin_px, gutter_px);
+    /// ```
+    ///
+    /// # Output
+    /// The number of cells actually added (0 for an empty or tree-less layout), with `slots`,
+    /// `assignment` and `crop` grown to match.
+    pub fn add_cells(
+        &mut self,
+        count: usize,
+        canvas: (u32, u32),
+        margin_px: u32,
+        gutter_px: u32,
+    ) -> usize {
+        if count == 0 || self.tree.is_none() {
+            return 0;
+        }
+
+        let mut added = 0;
+        for _ in 0..count {
+            // Always split the roomiest cell so the new photos get usable space.
+            let Some((target, rect)) = self
+                .slots
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, slot)| slot.area())
+                .map(|(index, slot)| (index, *slot))
+            else {
+                break;
+            };
+
+            let new_slot = self.slots.len();
+            // Cut across the longer side, so both halves stay roughly photo-shaped.
+            let axis = if rect.aspect() >= 1.0 {
+                Axis::Vertical
+            } else {
+                Axis::Horizontal
+            };
+            let Some(tree) = self.tree.as_mut() else {
+                break;
+            };
+            if !split_leaf(tree, target, new_slot, axis) {
+                break;
+            }
+
+            self.slots.push(rect);
+            // Photos are appended in order, so the next free photo index is the current length.
+            self.assignment.push(self.assignment.len());
+            self.crop.push(Crop::centred());
+            added += 1;
+            // Re-flow so the next iteration sees the shrunken cell.
+            self.reflow(canvas, margin_px, gutter_px);
+        }
+
+        if added > 0 {
+            self.reflow(canvas, margin_px, gutter_px);
+        }
+        added
+    }
+
     /// Randomize which photo sits in which cell, keeping the grid itself intact.
     ///
     /// # How to use
@@ -970,6 +1041,33 @@ fn split_at_path<'a>(node: &'a Node, path: &[bool]) -> Option<&'a Split> {
     }
 }
 
+/// Replace one leaf with a split holding that leaf plus a brand-new leaf.
+///
+/// # What it does
+/// Used by [`Layout::add_cells`]: finds the leaf for `target_slot` and swaps it for a 50/50 split
+/// whose second half is the new cell. Everything else in the tree is untouched.
+///
+/// # Output
+/// `true` when the leaf was found and split.
+fn split_leaf(node: &mut Node, target_slot: usize, new_slot: usize, axis: Axis) -> bool {
+    match node {
+        Node::Leaf { slot } if *slot == target_slot => {
+            *node = Node::Split(Split {
+                axis,
+                ratio: 0.5,
+                first: Box::new(Node::Leaf { slot: target_slot }),
+                second: Box::new(Node::Leaf { slot: new_slot }),
+            });
+            true
+        }
+        Node::Leaf { .. } => false,
+        Node::Split(split) => {
+            split_leaf(&mut split.first, target_slot, new_slot, axis)
+                || split_leaf(&mut split.second, target_slot, new_slot, axis)
+        }
+    }
+}
+
 /// Replace the split node that owns cell `target` with its sibling.
 ///
 /// # What it does
@@ -1125,6 +1223,50 @@ mod tests {
         // The shorter side is the margin limit, whichever way the sheet is turned.
         let page = PageSize::new(PageFormat::UsLetter, Orientation::Landscape);
         assert!((page.short_side_mm() - 215.9).abs() < 1e-3);
+    }
+
+    /// Adding photos must grow the grid without breaking the tiling or losing assignments.
+    #[test]
+    fn adding_cells_splits_the_biggest_cell() {
+        let canvas = a4().canvas_px(300);
+        let (mut rng, _) = make_rng(Some(17));
+        let mut layout = build_layout(&[1.0; 3], canvas, 118, 47, &mut rng);
+        let before = layout.assignment.clone();
+        let biggest = layout.slots.iter().map(|slot| slot.area()).max().unwrap();
+
+        let added = layout.add_cells(3, canvas, 118, 47);
+        layout.reflow(canvas, 118, 47);
+
+        assert_eq!(added, 3);
+        assert_eq!(layout.len(), 6);
+        assert_eq!(layout.assignment.len(), 6);
+        assert_eq!(layout.crop.len(), 6);
+
+        // Existing photos kept their cells; the new ones took the next indices.
+        assert_eq!(&layout.assignment[..3], &before[..]);
+        assert_eq!(&layout.assignment[3..], &[3, 4, 5]);
+        // No cell grew: the new photos were carved out of existing space.
+        let after_biggest = layout.slots.iter().map(|slot| slot.area()).max().unwrap();
+        assert!(after_biggest <= biggest);
+
+        // Still tiled and inside the page.
+        for (index, slot) in layout.slots.iter().enumerate() {
+            assert!(slot.w >= 1 && slot.h >= 1);
+            assert!(slot.x >= 118 && slot.y >= 118);
+            assert!(slot.x + slot.w <= canvas.0 - 118);
+            assert!(slot.y + slot.h <= canvas.1 - 118);
+            for other in &layout.slots[index + 1..] {
+                let overlap = slot.x < other.x + other.w
+                    && other.x < slot.x + slot.w
+                    && slot.y < other.y + other.h
+                    && other.y < slot.y + slot.h;
+                assert!(!overlap, "{slot:?} overlaps {other:?}");
+            }
+        }
+
+        // An empty layout cannot be grown: the app rebuilds it instead.
+        let mut empty = Layout::default();
+        assert_eq!(empty.add_cells(2, canvas, 118, 47), 0);
     }
 
     /// A layout of n cells must expose exactly n-1 draggable dividers.

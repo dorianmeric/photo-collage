@@ -28,6 +28,9 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
   weighted areas, so hero photos get more space. Reproducible with `--seed`.
 - **Aspect-aware matching** — slots and photos are both sorted by aspect ratio and paired, so
   portrait shots land in tall cells and landscape shots in wide ones.
+- **Add photos by dragging them in** — drop files (or a whole folder) from Explorer/Finder onto the
+  window. They are *added* to the collage: each new photo takes half of the largest cell, so the
+  photos already placed keep their cells and their framing.
 - **Frame each photo freely** — click a photo to select it, then drag its four white corner handles
   to zoom (up to 8×) and drag the photo itself to pan it inside its frame. Only the photo inside the
   frame changes; the grid never does. Escape cancels a framing gesture mid-drag, and
@@ -81,7 +84,8 @@ photo-collage-script photos/*.jpg
 ```
 
 1. **Select Photos** — pick 6–12 images (jpg, jpeg, png, webp, tif, tiff); a grid appears
-   immediately.
+   immediately. You can also **drop files or folders onto the window** at any time to add more
+   photos without losing the current grid.
 2. **Drag** one photo onto another: the target cell lights up green, both cells preview the
    swapped result while you hold the button, and the swap is committed on release. Dropping on
    empty space cancels.
@@ -210,7 +214,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ## Development
 
 ```bash
-cargo test        # 45 unit tests: geometry, framing, deletion, page formats, divider dragging, CLI validation, saving
+cargo test        # 52 unit tests: geometry, framing, deletion, drag-and-drop, page formats, CLI validation, saving
 cargo clippy      # clean
 cargo fmt
 ```
@@ -224,6 +228,8 @@ single `Layout::swap` call.
 - Cropping is free-form but limited to zoom + pan: no rotation and no aspect override. Zoom is
   capped at 8× (beyond that source pixels look soft on paper).
 - Framing belongs to the *cell*, not the photo: swapping two photos keeps each cell's framing.
+- Dropped folders are scanned one level deep for images; dropping while a load/export is running is
+  refused with a message, so drop again once it finishes.
 - Gestures, in one place: drag a cell = swap (pan when that cell is selected), drag a border =
   resize, drag a corner handle of the selected cell = zoom, Delete = remove the selected photo.
 - Changing paper settings (format, orientation, margin, gap, PPI) or rerolling the grid discards

@@ -214,6 +214,9 @@ enum Job {
         done: usize,
         total: usize,
         failed: usize,
+        /// `true` when the photos are being *added* to an existing collage (file drop) instead of
+        /// replacing the whole set (the "Select Photos" dialog).
+        append: bool,
     },
     Exporting {
         rx: Receiver<ExportMsg>,
@@ -390,7 +393,7 @@ impl CollageApp {
         };
 
         if !config.photos.is_empty() {
-            app.start_load(&cc.egui_ctx, config.photos);
+            app.start_load(&cc.egui_ctx, config.photos, false);
         }
         info!(
             "ready: {} ({} PPI, margin {} mm, gap {} mm)",
@@ -471,7 +474,7 @@ impl CollageApp {
     ///
     /// # Output
     /// Sets `self.job` to a loading job; results arrive in [`Self::poll_jobs`].
-    fn start_load(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+    fn start_load(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, append: bool) {
         if self.job.is_some() {
             self.status = Status::warning("Still busy — wait for the current job to finish.");
             return;
@@ -536,9 +539,13 @@ impl CollageApp {
                     done: 0,
                     total,
                     failed: 0,
+                    append,
                 });
-                self.status = Status::info(format!("Reading {total} photo(s) …"))
-                    .with_hint("Large files take a moment; the window stays responsive.");
+                self.status = Status::info(format!(
+                    "{} {total} photo(s) …",
+                    if append { "Adding" } else { "Reading" }
+                ))
+                .with_hint("Large files take a moment; the window stays responsive.");
             }
             Err(err) => {
                 self.report_error("Cannot start the photo reader", &err.to_string());
@@ -650,7 +657,11 @@ impl CollageApp {
 
         match &mut job {
             Job::Loading {
-                rx, done, failed, ..
+                rx,
+                done,
+                failed,
+                append,
+                ..
             } => loop {
                 match rx.try_recv() {
                     Ok(LoadMsg::Item {
@@ -672,7 +683,7 @@ impl CollageApp {
                         failed: failures,
                     }) => {
                         keep_running = false;
-                        self.finish_loading(ok, failures);
+                        self.finish_loading(ok, failures, *append);
                         break;
                     }
                     Err(TryRecvError::Empty) => break,
@@ -778,13 +789,19 @@ impl CollageApp {
     ///
     /// # Output
     /// Fills `self.layout` (via [`Self::regenerate_layout`]) and sets the status bar.
-    fn finish_loading(&mut self, ok: usize, failed: usize) {
+    fn finish_loading(&mut self, ok: usize, failed: usize, append: bool) {
         self.job = None;
 
         // Restore argument order: `incoming` is filled in completion order, which would make the
         // same `--seed` produce different tie-breaks (and therefore a different collage) each run.
         self.incoming.sort_by_key(|(index, _)| *index);
-        self.photos = self.incoming.drain(..).map(|(_, photo)| photo).collect();
+        let loaded: Vec<PhotoItem> = self.incoming.drain(..).map(|(_, photo)| photo).collect();
+
+        if append {
+            self.finish_append(loaded, failed);
+            return;
+        }
+        self.photos = loaded;
 
         if ok == 0 {
             self.status = Status::error(
@@ -807,6 +824,66 @@ impl CollageApp {
             warn!("loaded {ok} photo(s), skipped {failed}");
             self.status = Status::warning(format!(
                 "Loaded {ok} photo(s) and skipped {failed} unreadable file(s)."
+            ))
+            .with_hint("The activity log lists each skipped file and why.");
+            self.show_log = true;
+        }
+    }
+
+    /// Fold freshly loaded photos into an existing collage.
+    ///
+    /// # What it does
+    /// Appends the photos and grows the grid by the same amount with [`Layout::add_cells`], which
+    /// carves the new cells out of the biggest ones. Existing photos therefore keep their cells and
+    /// their framing — dropping a file feels like adding to the collage, not restarting it. If the
+    /// collage was empty, a fresh layout is generated instead.
+    ///
+    /// # How to use
+    /// Called from [`Self::finish_loading`] when the load came from a file drop.
+    ///
+    /// # Output
+    /// Grows `photos` and `layout`, re-flows the grid and reports the new count.
+    fn finish_append(&mut self, loaded: Vec<PhotoItem>, failed: usize) {
+        if loaded.is_empty() {
+            self.status = Status::error(
+                "None of the dropped files could be read.",
+                "check they are ordinary JPEG/PNG/WebP/TIFF photos (RAW files are not supported)",
+            );
+            self.show_log = true;
+            return;
+        }
+
+        let added = loaded.len();
+        self.photos.extend(loaded);
+
+        if self.layout.is_empty() || self.layout.len() + added != self.photos.len() {
+            // Nothing was on the page yet (or the counts drifted): rebuild cleanly.
+            self.regenerate_layout();
+        } else {
+            let (canvas_w, canvas_h) = self.canvas_px();
+            self.layout.add_cells(
+                added,
+                (canvas_w, canvas_h),
+                self.margin_px(),
+                self.gutter_px(),
+            );
+            self.layout
+                .reflow((canvas_w, canvas_h), self.margin_px(), self.gutter_px());
+            info!(
+                "appended {added} photo(s): {} cells now (new cells split the largest ones)",
+                self.layout.len()
+            );
+        }
+
+        if failed == 0 {
+            self.status = Status::success(format!(
+                "Added {added} photo(s) — {} in the collage.",
+                self.photos.len()
+            ))
+            .with_hint("Drop more files any time, or drag a border to make room.");
+        } else {
+            self.status = Status::warning(format!(
+                "Added {added} photo(s) and skipped {failed} unreadable file(s)."
             ))
             .with_hint("The activity log lists each skipped file and why.");
             self.show_log = true;
@@ -1126,6 +1203,132 @@ impl CollageApp {
             target: None,
         });
         debug!("drag started from cell {}", slot + 1);
+    }
+
+    /// Accept photos dropped onto the window from a file manager.
+    ///
+    /// # What it does
+    /// Reads egui's dropped-file list (Windows Explorer and the other native file managers hand us
+    /// absolute paths), expands dropped *folders* one level deep to the images inside them, and
+    /// hands the result to the loader in append mode. Nothing happens while another job is running.
+    ///
+    /// # How to use
+    /// Called once per frame from [`eframe::App::ui`].
+    ///
+    /// # Output
+    /// May start an append-load; otherwise explains in the status bar why nothing happened.
+    fn handle_file_drops(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+
+        info!("{} item(s) dropped on the window", dropped.len());
+        if self.job.is_some() {
+            warn!("ignoring the drop: a job is already running");
+            self.status = Status::warning(
+                "Still busy — the dropped files were ignored. Drop them again after.",
+            );
+            return;
+        }
+
+        // A dropped folder is a convenience: take the images directly inside it.
+        let mut paths = Vec::new();
+        for item in dropped {
+            if item.is_dir() {
+                match images_in_folder(&item) {
+                    Ok(found) if found.is_empty() => {
+                        warn!("no supported images in {}", item.display());
+                    }
+                    Ok(found) => {
+                        debug!("{}: {} image(s) found", item.display(), found.len());
+                        paths.extend(found);
+                    }
+                    Err(err) => warn!("cannot read {}: {err}", item.display()),
+                }
+            } else {
+                paths.push(item);
+            }
+        }
+
+        if paths.is_empty() {
+            self.status = Status::warning("Nothing to add — no image files in what you dropped.")
+                .with_hint("Drop jpg/png/webp/tiff files, or a folder that contains them.");
+            return;
+        }
+
+        self.start_load(ctx, paths, true);
+    }
+
+    /// Show a hint while files are being dragged over the window.
+    ///
+    /// # What it does
+    /// egui reports `hovered_files` while the OS drag is over the window. Painting the whole canvas
+    /// area in a translucent accent colour with a short instruction makes the drop target obvious
+    /// before the user lets go.
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] with the canvas rectangle.
+    ///
+    /// # Output
+    /// Draws an overlay (or nothing when no drag is in progress).
+    fn paint_drop_overlay(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let hovered = ui.ctx().input(|input| {
+            input
+                .raw
+                .hovered_files
+                .iter()
+                .filter_map(|file| file.path.as_ref())
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+        });
+        if hovered.is_empty() {
+            return;
+        }
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            rect,
+            0.0,
+            egui::Color32::from_rgba_unmultiplied(0, 168, 255, 28),
+        );
+        painter.rect_stroke(
+            rect.shrink(3.0),
+            6.0,
+            egui::Stroke::new(3.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+
+        let count = hovered.len();
+        let title = if count == 1 {
+            "Drop to add this photo".to_string()
+        } else {
+            format!("Drop to add these {count} files")
+        };
+        painter.text(
+            rect.center() - egui::vec2(0.0, 10.0),
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(24.0),
+            egui::Color32::WHITE,
+        );
+        painter.text(
+            rect.center() + egui::vec2(0.0, 18.0),
+            egui::Align2::CENTER_CENTER,
+            hovered
+                .first()
+                .map(|path| truncate_left(path, 60))
+                .unwrap_or_default(),
+            egui::FontId::proportional(14.0),
+            MUTED,
+        );
     }
 
     /// Start dragging the divider (border) between two cells.
@@ -1458,7 +1661,7 @@ impl CollageApp {
                 self.photos.clear();
                 self.incoming.clear();
                 self.layout = Layout::default();
-                self.start_load(ctx, paths);
+                self.start_load(ctx, paths, false);
             }
             None => {
                 debug!("photo selection cancelled");
@@ -1568,9 +1771,10 @@ impl CollageApp {
         );
         for (index, line) in [
             "Click 'Select Photos' to choose 6–12 images.",
+            "…or drag photo files (or a folder) from Explorer onto this window.",
             "Drag one photo onto another to swap them.",
-            "Right-click a photo to choose the part that is kept.",
-            "Photos are cropped, never stretched, and exported at print resolution.",
+            "Click a photo, then drag its corners to zoom or its body to move it inside the frame.",
+            "Select a photo and press Delete to remove it from the collage.",
         ]
         .iter()
         .enumerate()
@@ -2467,6 +2671,7 @@ impl CollageApp {
         if self.photos.is_empty() || self.layout.is_empty() {
             self.paint_empty_state(&painter, rect);
             self.paint_busy_overlay(ui, rect);
+            self.paint_drop_overlay(ui, rect);
             return;
         }
 
@@ -2531,6 +2736,7 @@ impl CollageApp {
         self.paint_divider_fill(&painter, &dividers, &divider_strips, hovered_divider);
         self.paint_drag_hint(ui);
         self.paint_busy_overlay(ui, page);
+        self.paint_drop_overlay(ui, rect);
     }
 }
 
@@ -2549,6 +2755,7 @@ impl eframe::App for CollageApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_jobs(&ctx);
+        self.handle_file_drops(&ctx);
         self.refresh_log_snapshot();
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar_contents(ui, &ctx));
@@ -2726,6 +2933,65 @@ fn pan_from_delta(
         (start_pan.0 + dx).clamp(0.0, 1.0),
         (start_pan.1 + dy).clamp(0.0, 1.0),
     )
+}
+
+/// Collect the image files directly inside `folder`, sorted by name.
+///
+/// # What it does
+/// Supports dropping a folder from Explorer: one level of `read_dir`, filtered by the extensions
+/// the app can decode. Sorting keeps the load order (and therefore the photo numbering) stable.
+///
+/// # How to use
+/// ```ignore
+/// let paths = images_in_folder(Path::new("C:/Photos/Holiday"))?;
+/// ```
+///
+/// # Output
+/// The image paths (possibly empty) or the I/O error from reading the folder.
+fn images_in_folder(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    const EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "tif", "tiff"];
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let supported = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| {
+                EXTENSIONS
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            })
+            .unwrap_or(false);
+        if supported {
+            found.push(path);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Shorten a long path for an on-screen label, keeping its tail (the file name) intact.
+///
+/// # What it does
+/// `…/2024/Holiday/IMG_0042.jpg` instead of a string that runs off the window. Character counting
+/// (not bytes) keeps it safe for non-ASCII paths.
+///
+/// # Output
+/// The original string when it is short enough, otherwise an ellipsis plus its tail.
+fn truncate_left(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let tail: String = text
+        .chars()
+        .skip(count - max_chars.saturating_sub(1))
+        .collect();
+    format!("…{tail}")
 }
 
 /// Normalize a path returned by the native save dialog to a format the writer supports.
@@ -2916,6 +3182,152 @@ mod tests {
         // Dragging far past the edge clamps instead of running away.
         let pan = pan_from_delta((0.5, 0.5), egui::vec2(-999.0, 999.0), (80.0, 80.0));
         assert_eq!(pan, (1.0, 0.0));
+    }
+
+    /// Dropping photos must grow the collage instead of replacing it.
+    #[test]
+    fn appending_photos_grows_the_collage() {
+        let (ctx, mut app) = test_app(4);
+        let before_cells = app.layout.len();
+        let before_photos = app.photos.len();
+        let before_framing = app.layout.crop.clone();
+
+        // Simulate two decoded photos arriving from a drop.
+        for index in 0..2 {
+            let image = egui::ColorImage::filled([4, 4], egui::Color32::from_rgb(1, 2, 3));
+            let texture = ctx.load_texture(format!("drop{index}"), image, Default::default());
+            app.incoming.push((
+                index,
+                PhotoItem {
+                    path: PathBuf::from(format!("dropped-{index}.jpg")),
+                    texture,
+                    aspect: 1.0,
+                },
+            ));
+        }
+
+        app.finish_loading(2, 0, true);
+
+        assert_eq!(app.photos.len(), before_photos + 2);
+        assert_eq!(app.layout.len(), before_cells + 2);
+        assert_eq!(app.layout.assignment.len(), app.photos.len());
+        // Existing cells kept their framing: the drop added to the collage, it did not restart it.
+        assert_eq!(&app.layout.crop[..before_cells], &before_framing[..]);
+        // Every photo is referenced once, and the new ones are at the end.
+        let mut photos = app.layout.assignment.clone();
+        photos.sort_unstable();
+        assert_eq!(photos, (0..app.photos.len()).collect::<Vec<_>>());
+        assert_eq!(app.status.severity, Severity::Success);
+    }
+
+    /// A drop of unreadable files must not damage the collage.
+    #[test]
+    fn appending_nothing_reports_an_error_and_keeps_the_grid() {
+        let (_ctx, mut app) = test_app(3);
+        let cells = app.layout.len();
+        app.finish_loading(0, 2, true);
+        assert_eq!(app.layout.len(), cells);
+        assert_eq!(app.photos.len(), 3);
+        assert_eq!(app.status.severity, Severity::Error);
+    }
+
+    /// Folder drops must pick up the image files inside, and nothing else.
+    #[test]
+    fn folders_are_scanned_for_images() {
+        let dir = std::env::temp_dir().join("pcs-folder-drop");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["b.JPG", "a.png", "notes.txt", "c.webp"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+
+        let found = images_in_folder(&dir).unwrap();
+        let names: Vec<String> = found
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["a.png", "b.JPG", "c.webp"],
+            "sorted, images only"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Long paths must be shortened without cutting the file name off.
+    #[test]
+    fn long_paths_are_truncated_on_the_left() {
+        let long = "C:/Users/someone/Pictures/2024/Holiday/IMG_0042.jpg";
+        let short = truncate_left(long, 20);
+        assert!(short.starts_with('…'));
+        assert!(short.ends_with("IMG_0042.jpg"));
+        assert_eq!(short.chars().count(), 20);
+        assert_eq!(truncate_left("a.jpg", 20), "a.jpg");
+    }
+
+    /// A real dropped-file event must reach the loader and grow the collage.
+    ///
+    /// This drives the same path Explorer does: an egui `dropped_files` event → `handle_file_drops`
+    /// → the worker thread → `finish_loading` → the grid grows.
+    #[test]
+    fn dropped_files_are_loaded_and_appended() {
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct Dropped(PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|err| err.to_string())
+            }
+        }
+
+        // A real, decodable image on disk.
+        let dir = std::env::temp_dir().join("pcs-drop-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo_path = dir.join("dropped.png");
+        image::RgbImage::from_pixel(120, 90, image::Rgb([9, 9, 9]))
+            .save(&photo_path)
+            .unwrap();
+
+        let (ctx, mut app) = test_app(3);
+        let before_photos = app.photos.len();
+        let before_cells = app.layout.len();
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            dropped_files: vec![
+                Arc::new(Dropped(photo_path)) as Arc<dyn egui::DroppedFile + Send + Sync>
+            ],
+            ..Default::default()
+        };
+        let mut output = ctx.run_pass(raw, |ctx| app.handle_file_drops(ctx));
+        // egui panics if a frame's texture deltas are dropped unhandled; nothing in a test paints.
+        output.textures_delta.clear();
+
+        // The loader is a real worker thread: pump frames until it reports back.
+        for _ in 0..500 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let mut output = ctx.run_pass(egui::RawInput::default(), |_| {});
+            output.textures_delta.clear();
+            app.poll_jobs(&ctx);
+            if app.job.is_none() {
+                break;
+            }
+        }
+
+        assert!(app.job.is_none(), "the drop should have finished loading");
+        assert_eq!(app.photos.len(), before_photos + 1, "one photo added");
+        assert_eq!(app.layout.len(), before_cells + 1, "one cell added");
+        assert!(app.photos.last().unwrap().path.ends_with("dropped.png"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A corner drag must be recognised on the handles and not on the cell body.
