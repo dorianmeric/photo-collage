@@ -1,96 +1,194 @@
 # photo-collage-script
 
-A small desktop tool that turns 6–12 photos into a printable A4 collage.
+Turn a handful of photos into a print-ready A4 collage — interactively in a window, or straight
+from the command line.
 
-The grid is generated with a randomized binary space partition, so the result is an
-asymmetric "editorial" layout instead of an even grid: a few photos get bigger slots,
-the rest fill in around them, and each photo is cropped (not squashed) to fit its slot.
-Export renders the collage at true print resolution — A4 at 300 PPI.
+The grid is generated with a randomised binary space partition, so the result is an asymmetric
+"editorial" layout instead of an even table of cells: a few photos get the bigger slots, the rest
+fill in around them, and every photo is *cropped* (never squashed) to fit. Export renders at true
+print resolution — A4 at 300 PPI by default.
+
+```
++---------------------------+            Drag one photo onto another to swap them.
+|  +-------+  +------+      |            The grid shows the result while you hold,
+|  |  hero |  |      |  +--+|            and only commits when you release.
+|  |       |  +------+  |  ||
+|  |       |  +------+  +--+|
+|  +-------+  |      |      |
+|  +-------------+  +--+    |
+|  |             |  |  |    |
+|  +-------------+  +--+    |
++---------------------------+
+```
 
 ## Features
 
-- **Randomized asymmetric grids** — recursive BSP splitting with jittered split points
-  and weighted slot areas, so hero photos get more space.
-- **Smart photo/slot pairing** — slots and photos are both sorted by aspect ratio and
-  matched, so portrait photos land in portrait slots.
-- **Non-destructive cropping** — each photo is center-cropped to its slot; right-click a
-  photo to cycle the focal anchor (center / top / bottom / left / right), which is handy
-  for keeping heads in frame.
-- **Manual arrangement** — left-click one photo then another to swap them, or shuffle
-  the whole layout.
-- **A4 print output** — portrait or landscape, configurable page margin and gutter in
-  millimeters, exported at 300 PPI (2480 × 3508 or 3508 × 2480).
-- **EXIF orientation respected** — photos taken on a phone are rotated upright before
-  cropping.
-- **Fast** — images are decoded in parallel with [rayon](https://crates.io/crates/rayon);
-  exports use Lanczos3 resampling from the original files, not from previews.
+- **Randomised asymmetric grids** — recursive BSP splitting with jittered split points and
+  weighted areas, so hero photos get more space. Reproducible with `--seed`.
+- **Aspect-aware matching** — slots and photos are both sorted by aspect ratio and paired, so
+  portrait shots land in tall cells and landscape shots in wide ones.
+- **Non-destructive framing** — each photo is centre-cropped to its cell; right-click cycles the
+  focal anchor (centre / top / bottom / left / right) to keep heads in frame.
+- **Swap by drag-and-drop or click** — drag a photo onto another one to see the swap previewed
+  live under the cursor and applied on release; or click two photos in turn. Dropping on empty
+  space cancels cleanly.
+- **Choose the export quality** — the PPI control in the toolbar (or `--dpi` on the command line)
+  takes any value from 72 to 1200. 300 PPI is the default and gives a true print-quality A4;
+  150 makes small files, 600–1200 is for large-format printing. The pixel size of the page is
+  shown right next to the control, and anything above 600 PPI warns about the memory and time
+  before you export.
+- **EXIF orientation respected** — phone photos are rotated upright before cropping.
+- **Scriptable** — `--export` renders and exits without opening a window; same pipeline, same
+  pixels, non-zero exit code on failure. Both modes read the EXIF orientation, so a portrait phone
+  shot gets a portrait cell either way.
+- **Tells you what it is doing** — a status bar that says what happened and how to fix problems,
+  an in-app activity log, and leveled stderr output (`-v`, `-vv`).
+- **Fast** — parallel decode with [rayon](https://crates.io/crates/rayon); exports resample
+  Lanczos3 from the original files, not from previews.
 
 ## Requirements
 
-- [Rust](https://rustup.rs/) 1.85+ (the crate uses edition 2024)
-- A GPU/desktop environment supported by [eframe](https://crates.io/crates/eframe)
-  (Windows, macOS, Linux)
+- [Rust](https://rustup.rs/) 1.88+ (edition 2024; the code uses let-chains)
+- A GPU/desktop environment supported by [eframe](https://crates.io/crates/eframe) for the
+  interactive mode (Windows, macOS, Linux). `--export` needs no window at all.
 
-## Build and run
+## Build
 
 ```bash
-git clone <repo-url>
-cd photo-collage-script
-cargo run --release
+cargo build --release
+# binary: target/release/photo-collage-script
 ```
 
-`--release` is strongly recommended: debug builds resize export tiles with unoptimized
-image code and are substantially slower.
+`--release` is strongly recommended: debug builds resize export tiles with unoptimized image code
+and are several times slower.
 
-## Usage
+## Usage — interactive
 
-1. **Select Photos** — pick 6–12 images (jpg, jpeg, png, webp, tif, tiff). A grid is
-   generated immediately.
-2. **New Asymmetric Grid** — reroll the layout for the same photos.
-3. **Shuffle Photos** — keep the layout, reposition the photos.
-4. **Left-click** a photo to select it, then left-click another to swap them.
-   **Right-click** a photo to cycle its crop anchor.
-5. Adjust **A4** orientation, **Margin**, and **Gap** as needed with the toolbar controls.
-6. **Export A4 (300 PPI)** — save as JPEG (quality 95, tagged 300 DPI) or PNG.
+```bash
+photo-collage-script photos/*.jpg
+```
 
-## Export formats
+1. **Select Photos** — pick 6–12 images (jpg, jpeg, png, webp, tif, tiff); a grid appears
+   immediately.
+2. **Drag** one photo onto another: the target cell lights up green, both cells preview the
+   swapped result while you hold the button, and the swap is committed on release. Dropping on
+   empty space cancels.
+3. Prefer clicking? Click one photo, then another; click the same one again to clear.
+4. **Right-click** any photo to cycle its crop anchor.
+5. **New Layout** rerolls the grid shape, **Shuffle** keeps the shape but moves the photos, and
+   changing A4 orientation / Margin / Gap / PPI rerolls the grid.
+6. **PPI** sets the export resolution: drag it, or click and type any value from 72 to 1200. The
+   muted label beside it (`2480×3508 px` at the default 300) shows the page size you will get.
+7. **Export A4** writes to the preset path (from `--output`); **Save as…** picks a new one.
+   **Show Log** reveals the activity log with the reason for anything that failed.
 
-| Format | Notes |
-| ------ | ----- |
-| JPEG   | Quality 95, pixel density tagged as 300 DPI. Small files, print-ready. |
-| PNG    | Lossless, larger files. |
+The toolbar also shows the seed of the layout on screen, so a grid you like can be reproduced with
+`--seed`.
 
-The page is white-filled, so files can be sent straight to a print shop.
+## Usage — command line
+
+```
+Usage: photo-collage-script [OPTIONS] [PHOTOS]...
+
+Arguments:
+  [PHOTOS]...  Photo files to open in the editor (jpg, jpeg, png, webp, tif, tiff)
+Options:
+  -o, --output <PATH>          Where to write the collage; skips the save dialog
+      --export                 Render and save immediately instead of opening a window
+  -O, --orientation <O>        portrait | landscape            [default: portrait]
+      --margin-mm <MM>         White page margin in millimetres; must leave a printable area [default: 10]
+      --gap-mm <MM>            Gap between photos in millimetres  [default: 4]
+      --dpi <DPI>              Print resolution, 72-1200        [default: 300]
+  -s, --seed <N>               Seed for the randomised layout
+  -v, --verbose...             Print what the app is doing (repeat for more detail)
+  -q, --quiet                  Only print this tool's errors
+  -h, --help                   Full help with examples
+```
+
+Examples:
+
+```bash
+# Editor, landscape paper, no margin fuss
+photo-collage-script -O landscape --margin-mm 6 photos/*.jpg
+
+# Headless render, verbose, reproducible grid
+photo-collage-script -v --export --seed 4212 -o collage.jpg photos/*.jpg
+
+# Large print: A4 landscape at 600 PPI, lossless
+photo-collage-script -v --export -O landscape --dpi 600 -o collage.png photos/*.jpg
+```
+
+Exit codes: `0` success, `1` render/save failure, `2` bad command line.
+
+## Feedback you get
+
+| Channel | What it shows |
+| --- | --- |
+| Status bar | One line: what just happened plus a `→` hint for what to do next |
+| Activity log (`Show Log`) | Timestamped history, colour-coded, "problems only" filter. Opens automatically for failures and for high-PPI advisories |
+| Overlay card | Spinner + progress bar while photos are read or the page is rendered |
+| stderr | The same messages at `-v` / `-vv` (warnings and errors always; `-q` silences everything but this tool's errors). Third-party chatter from winit/wgpu is filtered out |
+
+Typical failures are explained rather than just reported, e.g. an unreadable file yields
+`skipping <file>: cannot decode pixels (…)` and the hint that RAW files are not supported.
 
 ## Presets
 
 | Preset | Pixels |
-| ------ | ------ |
+| --- | --- |
+| A4 portrait @ 150 PPI | 1240 × 1754 |
 | A4 portrait @ 300 PPI | 2480 × 3508 |
-| A4 landscape @ 300 PPI | 3508 × 2480 |
+| A4 portrait @ 600 PPI | 4961 × 7016 |
+| A4 portrait @ 1200 PPI | 9921 × 14031 |
 
-Both are defined as constants at the top of `src/main.rs` (`A4_PORTRAIT`,
-`A4_LANDSCAPE`, `MM_TO_PX`), so other page sizes are a small edit away.
+Any value in `72..=1200` works, not just these — landscape swaps the axes. Page size lives in
+`src/grid.rs` (`Orientation::A4_PORTRAIT_MM` / `A4_LANDSCAPE_MM`); other paper sizes are a local
+change.
+
+Rough cost per export (6-photo A4, release build): 150 PPI ≈ 0.5 s / 130 KB, 300 PPI ≈ 1 s /
+370 KB, 600 PPI ≈ 2.5 s / 1.2 MB, 1200 PPI ≈ 10 s / 4 MB. The page alone is ~25 MB of RAM at
+300 PPI and ~400 MB at 1200 PPI, which is why the GUI warns above 600.
 
 ## How it works
 
-1. `split_bsp` recursively splits the printable area, alternating split direction based
-   on the region's aspect ratio and jittering the split point for 4+ photos.
-2. Slot and photo lists are sorted by aspect ratio and zipped together, producing
-   `slot_assignment`.
-3. The preview draws each photo through a texture with UV bounds computed by
-   `compute_crop_uv`, matching what the export will produce.
-4. Export re-reads each source file, crops/resizes it in parallel, then composites the
-   tiles onto the white page.
+```
+src/main.rs     CLI dispatch: --export → run_headless, otherwise run_gui
+src/cli.rs      clap definitions, validation, hints, Config
+src/grid.rs     page geometry: weights, BSP split, aspect matching, seeds
+src/render.rs   decode + EXIF, crop UVs, Lanczos3 tiles, composite, save JPEG/PNG
+src/logging.rs  leveled logger mirrored into an in-app log ring buffer
+src/app.rs      eframe/egui front-end: preview, interactions, export, panels
+```
+
+1. `grid::split_bsp` recursively cuts the printable area, alternating direction by aspect and
+   jittering the cut point for 4+ photos.
+2. Slots and photos are sorted by aspect ratio and zipped, producing `assignment[slot] = photo`.
+3. The preview draws textures through UV bounds from `render::compute_crop_uv` — the same maths
+   the exporter uses, which is why what you see is what you get.
+4. Export re-reads each source file, renders tiles in parallel, composites them onto a white page
+   and writes JPEG (quality 95, density tagged) or PNG.
+
+## Development
+
+```bash
+cargo test        # 25 unit tests: geometry, cropping, CLI validation, logging, compositing, saving
+cargo clippy      # clean
+cargo fmt
+```
+
+The drag-and-drop preview is deliberately implemented as "don't touch the layout until release"
+(`CollageApp::preview_photo_index` pretends the swap has happened), which keeps the commit path a
+single `Layout::swap` call.
 
 ## Notes and limitations
 
-- Photos are stretched to fill slots with a normalized center-anchored crop; there is no
-  per-photo zoom control (only the five crop anchors).
-- The grid is regenerated from scratch when margin, gap, or orientation changes, so
-  manual swaps are lost.
-- Very large photo sets (>15) produce thin slots; the layout is tuned for 6–12 photos.
-- Export blocks the UI thread while rendering.
+- Cropping is centre-anchored (or one of five fixed anchors); there is no per-photo zoom.
+- Changing paper settings (orientation, margin, gap, PPI) or rerolling the grid discards manual
+  swaps.
+- The layout is tuned for 6–12 photos; anything outside that range prints a warning (13+ already
+  looks cramped, and very large sets produce thin slivers).
+- Export disables the export button (not the window) while it runs. The page is encoded next to
+  the destination and renamed into place, so a failed export never truncates an existing file.
 
 ## License
 

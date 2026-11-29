@@ -1,553 +1,262 @@
-use std::error::Error;
-use std::fs::File;
-use std::path::{Path, PathBuf};
+//! `photo-collage-script` — turn a handful of photos into a print-ready A4 collage.
+//!
+//! The crate is deliberately split so the same pipeline can be driven two ways:
+//!
+//! | module | responsibility |
+//! | --- | --- |
+//! | [`cli`] | `clap` arguments → validated [`cli::Config`] |
+//! | [`grid`] | page geometry: slot rectangles, photo/slot matching, seeds |
+//! | [`render`] | decode, crop, Lanczos3 resample, composite, write JPEG/PNG |
+//! | [`logging`] | leveled stderr output mirrored into an in-app log buffer |
+//! | [`app`] | the interactive eframe/egui front-end (drag-and-drop, preview, export) |
+//!
+//! [`run_headless`] is the non-GUI path used by `--export`; it reuses [`grid`] and [`render`]
+//! verbatim, so a scripted run and a hand-arranged run produce identical pixels for the same seed.
 
+mod app;
+mod cli;
+mod grid;
+mod logging;
+mod render;
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::Parser;
 use eframe::egui;
-use image::codecs::jpeg::{JpegEncoder, PixelDensity};
-use image::imageops::{replace, FilterType};
-use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Rgb, RgbImage};
-use rand::seq::{IndexedRandom, SliceRandom};
-use rand::{Rng, RngExt};
-use rayon::prelude::*;
+use log::{debug, error, info, trace, warn};
 
-// A4 at 300 PPI (210 x 297 mm)
-const A4_PORTRAIT: (u32, u32) = (2480, 3508);
-const A4_LANDSCAPE: (u32, u32) = (3508, 2480);
-const MM_TO_PX: f32 = 300.0 / 25.4;
+use crate::cli::{Args, Config};
+use crate::logging::LogStore;
 
-const CROP_ANCHORS: [(f32, f32); 5] = [
-    (0.5, 0.5), // Center
-    (0.5, 0.2), // Top bias (portraits / heads)
-    (0.5, 0.8), // Bottom bias
-    (0.2, 0.5), // Left bias
-    (0.8, 0.5), // Right bias
-];
+/// Entry point: parse, validate, then either export headlessly or open the editor.
+///
+/// # What it does
+/// 1. Parses the command line with `clap` (which handles `--help`/`--version` itself).
+/// 2. Installs the logger so that even validation problems are reported consistently.
+/// 3. Validates the arguments into a [`Config`], printing hints and exiting with code 2 on error.
+/// 4. Prints non-fatal advisories (e.g. an unusual photo count) as warnings.
+/// 5. Dispatches to [`run_headless`] or [`run_gui`].
+///
+/// # How to use
+/// ```text
+/// photo-collage-script --export -v -o collage.jpg photos/*.jpg   # scripted
+/// photo-collage-script photos/*.jpg                              # interactive
+/// ```
+///
+/// # Output
+/// [`ExitCode::SUCCESS`] on success, [`ExitCode::FAILURE`] when rendering/saving failed, and `2`
+/// when the command line itself was wrong (the same convention `clap` uses).
+fn main() -> ExitCode {
+    let args = Args::parse();
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Orientation {
-    Portrait,
-    Landscape,
-}
+    // The logger must exist before validation: `Config::try_from_args` can log (e.g. "no --output
+    // given, writing …"), and the GUI needs the buffer it returns.
+    let logs = logging::init(args.verbose, args.quiet);
+    info!(
+        "photo-collage-script {} ({}, {} PPI)",
+        env!("CARGO_PKG_VERSION"),
+        args.orientation.into_orientation().label(),
+        args.dpi
+    );
 
-#[derive(Clone, Copy)]
-struct Slot {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-}
-
-struct PhotoItem {
-    path: PathBuf,
-    texture: egui::TextureHandle,
-    aspect: f32,
-}
-
-/// Recursively partition a rectangle into proportional, aspect-balanced slots.
-fn split_bsp(
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-    weights: &[f32],
-    gutter: u32,
-    rng: &mut impl Rng,
-) -> Vec<Slot> {
-    let n = weights.len();
-    if n <= 1 {
-        return vec![Slot {
-            x,
-            y,
-            w: w.max(1),
-            h: h.max(1),
-        }];
-    }
-
-    let mut mid = n / 2;
-    if n >= 4 {
-        let jitter = [-1_isize, 0, 0, 1].choose(rng).copied().unwrap_or(0);
-        mid = (mid as isize + jitter).clamp(1, (n - 1) as isize) as usize;
-    }
-
-    let (left_w, right_w) = weights.split_at(mid);
-    let sum_left: f32 = left_w.iter().sum();
-    let sum_total: f32 = weights.iter().sum();
-    let ratio = (sum_left / sum_total.max(0.001)).clamp(0.32, 0.68);
-
-    // Split perpendicular to the longer side to preserve healthy photo aspect ratios
-    let aspect = w as f32 / h.max(1) as f32;
-    let split_vertical = if aspect > 1.15 {
-        true
-    } else if aspect < 1.0 / 1.15 {
-        false
-    } else {
-        rng.random_bool(0.5)
+    let config = match Config::try_from_args(&args) {
+        Ok(config) => config,
+        Err(error) => {
+            error.report();
+            return ExitCode::from(2);
+        }
     };
 
-    if split_vertical {
-        let avail_w = w.saturating_sub(gutter);
-        let w1 = ((avail_w as f32) * ratio).round() as u32;
-        let w2 = avail_w.saturating_sub(w1);
-        let mut res = split_bsp(x, y, w1, h, left_w, gutter, rng);
-        res.extend(split_bsp(
-            x + w1 + gutter.min(w.saturating_sub(w1)),
-            y,
-            w2,
-            h,
-            right_w,
-            gutter,
-            rng,
-        ));
-        res
+    for warning in config.warnings() {
+        warn!("{warning}");
+    }
+
+    if config.headless {
+        run_headless(&config)
     } else {
-        let avail_h = h.saturating_sub(gutter);
-        let h1 = ((avail_h as f32) * ratio).round() as u32;
-        let h2 = avail_h.saturating_sub(h1);
-        let mut res = split_bsp(x, y, w, h1, left_w, gutter, rng);
-        res.extend(split_bsp(
-            x,
-            y + h1 + gutter.min(h.saturating_sub(h1)),
-            w,
-            h2,
-            right_w,
-            gutter,
-            rng,
-        ));
-        res
+        run_gui(config, logs)
     }
 }
 
-/// Compute normalized [0..1] crop UV bounds matching ImageOps.fit centering behavior.
-fn compute_crop_uv(img_aspect: f32, slot_aspect: f32, anchor: (f32, f32)) -> (f32, f32, f32, f32) {
-    if img_aspect > slot_aspect {
-        let u_span = (slot_aspect / img_aspect).clamp(0.01, 1.0);
-        let u_min = (1.0 - u_span) * anchor.0;
-        (u_min, 0.0, u_min + u_span, 1.0)
-    } else {
-        let v_span = (img_aspect / slot_aspect).clamp(0.01, 1.0);
-        let v_min = (1.0 - v_span) * anchor.1;
-        (0.0, v_min, 1.0, v_min + v_span)
-    }
-}
+/// Render and save without opening a window.
+///
+/// # What it does
+/// 1. Reads only the image *headers* (`image_dimensions`) to learn each photo's shape — much
+///    cheaper than decoding everything twice, and enough to build the grid.
+/// 2. Builds the layout from the CLI seed (logging the seed so the grid is reproducible).
+/// 3. Renders every cell in parallel, logging progress.
+/// 4. Writes the page and reports size, elapsed time and any skipped photos.
+///
+/// # How to use
+/// Reached via `--export`. `Config::try_from_args` has already guaranteed at least one photo and a
+/// usable destination path.
+///
+/// # Output
+/// [`ExitCode::SUCCESS`] when the file was written (even if some photos were skipped, in which
+/// case the page has white holes and a warning is logged), [`ExitCode::FAILURE`] otherwise.
+fn run_headless(config: &Config) -> ExitCode {
+    let (canvas_w, canvas_h) = config.canvas_px();
+    info!(
+        "headless export: {} photo(s) → {} @ {} PPI ({}×{} px), margin {} mm, gap {} mm",
+        config.photos.len(),
+        config
+            .output
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<no output>".to_string()),
+        config.dpi,
+        canvas_w,
+        canvas_h,
+        config.margin_mm,
+        config.gap_mm
+    );
 
-fn load_oriented_image(path: &Path) -> Result<DynamicImage, Box<dyn Error>> {
-    let mut decoder = ImageReader::open(path)?
-        .with_guessed_format()?
-        .into_decoder()?;
-    let orientation = decoder.orientation()?;
-    let mut img = DynamicImage::from_decoder(decoder)?;
-    img.apply_orientation(orientation);
-    Ok(img)
-}
-
-struct CollageApp {
-    photos: Vec<PhotoItem>,
-    slots: Vec<Slot>,
-    slot_assignment: Vec<usize>,
-    crop_indices: Vec<usize>,
-    selected_slot: Option<usize>,
-    orientation: Orientation,
-    margin_mm: f32,
-    gutter_mm: f32,
-    status: String,
-}
-
-impl Default for CollageApp {
-    fn default() -> Self {
-        Self {
-            photos: Vec::new(),
-            slots: Vec::new(),
-            slot_assignment: Vec::new(),
-            crop_indices: Vec::new(),
-            selected_slot: None,
-            orientation: Orientation::Portrait,
-            margin_mm: 10.0,
-            gutter_mm: 4.0,
-            status: "Click 'Select Photos' to choose 6–12 images. Left-click two photos to swap; right-click to shift crop.".into(),
-        }
-    }
-}
-
-impl CollageApp {
-    fn canvas_size(&self) -> (u32, u32) {
-        match self.orientation {
-            Orientation::Portrait => A4_PORTRAIT,
-            Orientation::Landscape => A4_LANDSCAPE,
-        }
-    }
-
-    fn load_photos(&mut self, ctx: &egui::Context) {
-        let Some(paths) = rfd::FileDialog::new()
-            .set_title("Select Photos for Collage")
-            .add_filter("Images", &["jpg", "jpeg", "png", "webp", "tif", "tiff"])
-            .pick_files()
-        else {
-            return;
-        };
-
-        // Decode and build thumbnails in parallel across CPU cores
-        let decoded: Vec<(PathBuf, f32, egui::ColorImage)> = paths
-            .par_iter()
-            .filter_map(|path| {
-                let img = load_oriented_image(path).ok()?;
-                let (w, h) = img.dimensions();
-                let aspect = w as f32 / h.max(1) as f32;
-                let thumb = img.thumbnail(1200, 1200).to_rgb8();
-                let size = [thumb.width() as usize, thumb.height() as usize];
-                let color_img = egui::ColorImage::from_rgb(size, thumb.as_raw());
-                Some((path.clone(), aspect, color_img))
-            })
-            .collect();
-
-        if decoded.is_empty() {
-            self.status = "No readable images found in selection.".into();
-            return;
-        }
-
-        self.photos = decoded
-            .into_iter()
-            .enumerate()
-            .map(|(i, (path, aspect, color_img))| {
-                let tex = ctx.load_texture(
-                    format!("photo_{i}_{}", path.display()),
-                    color_img,
-                    egui::TextureOptions::LINEAR,
-                );
-                PhotoItem {
-                    path,
-                    texture: tex,
-                    aspect,
+    // 1. Header-only dimension probing (EXIF-aware): skip unreadable files rather than fail the
+    //    whole run. Using the oriented aspect keeps this identical to what the editor would do.
+    let mut usable_photos = Vec::new();
+    let mut aspects = Vec::new();
+    for photo in &config.photos {
+        match render::probe_aspect(photo) {
+            Ok(aspect) => {
+                debug!("{}: aspect {aspect:.3}", photo.display());
+                usable_photos.push(photo.clone());
+                aspects.push(aspect);
+            }
+            Err(reason) => {
+                warn!("skipping {}: {reason}", photo.display());
+                for hint in render::hints_for(&reason) {
+                    info!("hint: {hint}");
                 }
-            })
-            .collect();
-
-        self.regenerate_grid();
+            }
+        }
     }
 
-    fn regenerate_grid(&mut self) {
-        let n = self.photos.len();
-        if n == 0 {
-            return;
-        }
+    if usable_photos.is_empty() {
+        error!("none of the given photos could be read");
+        error!("hint: check they are ordinary JPEG/PNG/WebP/TIFF files and not RAW or damaged");
+        error!("hint: run with -v to see the per-file reason");
+        return ExitCode::FAILURE;
+    }
 
-        let (cw, ch) = self.canvas_size();
-        let margin = (self.margin_mm * MM_TO_PX).round() as u32;
-        let gutter = (self.gutter_mm * MM_TO_PX).round() as u32;
-
-        let mut rng = rand::rng();
-        let hero_count = (n / 4).max(1);
-        let mut weights: Vec<f32> = Vec::with_capacity(n);
-        for i in 0..n {
-            // Hero slots get noticeably more area so the grid reads as editorial
-            weights.push(if i < hero_count {
-                rng.random_range(1.65..=2.15)
-            } else {
-                rng.random_range(0.85..=1.15)
-            });
-        }
-        weights.shuffle(&mut rng);
-
-        let inner_w = cw.saturating_sub(2 * margin);
-        let inner_h = ch.saturating_sub(2 * margin);
-        self.slots = split_bsp(margin, margin, inner_w, inner_h, &weights, gutter, &mut rng);
-
-        // Pair portrait photos with portrait slots and landscape photos with landscape slots
-        let mut slot_order: Vec<usize> = (0..n).collect();
-        slot_order.sort_by(|&a, &b| {
-            let ar_a = self.slots[a].w as f32 / self.slots[a].h.max(1) as f32;
-            let ar_b = self.slots[b].w as f32 / self.slots[b].h.max(1) as f32;
-            ar_a.total_cmp(&ar_b)
-        });
-
-        let mut photo_order: Vec<usize> = (0..n).collect();
-        photo_order.sort_by(|&a, &b| self.photos[a].aspect.total_cmp(&self.photos[b].aspect));
-
-        self.slot_assignment = vec![0; n];
-        for (s_idx, p_idx) in slot_order.into_iter().zip(photo_order) {
-            self.slot_assignment[s_idx] = p_idx;
-        }
-
-        self.crop_indices = vec![0; n];
-        self.selected_slot = None;
-        self.status = format!(
-            "{n} photos arranged. Left-click two photos to swap; right-click a photo to cycle crop anchor."
+    // 2. Deterministic layout: same photos + same seed + same paper = same grid.
+    let (mut rng, seed) = grid::make_rng(config.seed);
+    info!("layout seed {seed} (reproduce this grid with --seed {seed})");
+    let layout = grid::build_layout(
+        &aspects,
+        (canvas_w, canvas_h),
+        config.margin_px(),
+        config.gutter_px(),
+        &mut rng,
+    );
+    debug!(
+        "{} cells, largest is {} px wide and {} px²",
+        layout.len(),
+        layout
+            .slots
+            .iter()
+            .map(|slot| slot.w)
+            .max()
+            .unwrap_or_default(),
+        layout
+            .slots
+            .iter()
+            .map(|slot| slot.area())
+            .max()
+            .unwrap_or_default()
+    );
+    for (index, slot) in layout.slots.iter().enumerate() {
+        // Trace level is for reproducing a specific layout while debugging geometry.
+        trace!(
+            "cell {}: x={} y={} w={} h={} photo={} crop={}",
+            index + 1,
+            slot.x,
+            slot.y,
+            slot.w,
+            slot.h,
+            layout.photo_for_slot(index) + 1,
+            layout.crop.get(index).copied().unwrap_or(0)
         );
     }
 
-    fn shuffle_photos(&mut self) {
-        if self.slot_assignment.is_empty() {
-            return;
+    // 3. Render in parallel, logging every few cells so a long run looks alive.
+    let started = std::time::Instant::now();
+    let jobs = render::jobs_for(&layout, &usable_photos);
+    let outcome = render::render_collage(&jobs, (canvas_w, canvas_h), |done, total| {
+        if done == total || done % 4 == 0 {
+            info!("rendered {done}/{total} cells");
         }
-        let mut rng = rand::rng();
-        self.slot_assignment.shuffle(&mut rng);
-        self.selected_slot = None;
-        self.status = "Shuffled photo positions.".into();
+    });
+    for failure in &outcome.failures {
+        warn!("{failure}");
     }
 
-    fn export_collage(&mut self) {
-        if self.slots.is_empty() {
-            return;
+    // 4. Write it out.
+    let output = config
+        .output
+        .as_ref()
+        .expect("headless mode always resolves an output path");
+    match render::save_image(&outcome.canvas, output, config.dpi) {
+        Ok(bytes) => {
+            info!(
+                "wrote {} ({:.0} KB) in {:.1} s",
+                output.display(),
+                bytes as f64 / 1024.0,
+                started.elapsed().as_secs_f32()
+            );
+            if !outcome.failures.is_empty() {
+                warn!(
+                    "{} photo(s) were skipped; those cells are white",
+                    outcome.failures.len()
+                );
+            }
+            ExitCode::SUCCESS
         }
-
-        let Some(out_path) = rfd::FileDialog::new()
-            .set_title("Save High-Res A4 Collage")
-            .set_file_name("A4_Collage_300DPI.jpg")
-            .add_filter("JPEG (Print Quality)", &["jpg", "jpeg"])
-            .add_filter("PNG (Lossless)", &["png"])
-            .save_file()
-        else {
-            return;
-        };
-
-        let (cw, ch) = self.canvas_size();
-
-        // Crop and Lanczos3-resize every slot in parallel from original source files
-        let rendered_tiles: Vec<Option<(u32, u32, RgbImage)>> = self
-            .slots
-            .par_iter()
-            .enumerate()
-            .map(|(idx, slot)| {
-                let photo = &self.photos[self.slot_assignment[idx]];
-                let anchor = CROP_ANCHORS[self.crop_indices[idx]];
-                let img = load_oriented_image(&photo.path).ok()?;
-                let (iw, ih) = img.dimensions();
-
-                let img_aspect = iw as f32 / ih.max(1) as f32;
-                let slot_aspect = slot.w as f32 / slot.h.max(1) as f32;
-                let (u0, v0, u1, v1) = compute_crop_uv(img_aspect, slot_aspect, anchor);
-
-                let cx = (u0 * iw as f32).round() as u32;
-                let cy = (v0 * ih as f32).round() as u32;
-                let cw_crop = ((u1 - u0) * iw as f32)
-                    .round()
-                    .max(1.0)
-                    .min((iw.saturating_sub(cx)) as f32) as u32;
-                let ch_crop = ((v1 - v0) * ih as f32)
-                    .round()
-                    .max(1.0)
-                    .min((ih.saturating_sub(cy)) as f32) as u32;
-
-                let cropped = img.crop_imm(cx, cy, cw_crop, ch_crop);
-                let resized = cropped.resize_exact(slot.w, slot.h, FilterType::Lanczos3);
-                Some((slot.x, slot.y, resized.to_rgb8()))
-            })
-            .collect();
-
-        let mut full_canvas = RgbImage::from_pixel(cw, ch, Rgb([255, 255, 255]));
-        for tile in rendered_tiles.into_iter().flatten() {
-            replace(&mut full_canvas, &tile.2, tile.0 as i64, tile.1 as i64);
-        }
-
-        let save_result: Result<(), Box<dyn Error>> = (|| {
-            let is_png = out_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("png"))
-                .unwrap_or(false);
-
-            if is_png {
-                full_canvas.save(&out_path)?;
-            } else {
-                let file = File::create(&out_path)?;
-                let mut encoder = JpegEncoder::new_with_quality(file, 95);
-                encoder.set_pixel_density(PixelDensity::dpi(300));
-                encoder.encode_image(&full_canvas)?;
+        Err(reason) => {
+            error!("cannot save {}: {reason}", output.display());
+            for hint in render::hints_for(&reason) {
+                error!("hint: {hint}");
             }
-            Ok(())
-        })();
-
-        match save_result {
-            Ok(()) => {
-                self.status = format!("Exported 300 PPI A4 collage to {}", out_path.display());
-            }
-            Err(err) => {
-                self.status = format!("Export failed: {err}");
-            }
+            ExitCode::FAILURE
         }
     }
 }
 
-impl eframe::App for CollageApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("1. Select Photos").clicked() {
-                    self.load_photos(&ctx);
-                }
-                if ui.button("New Asymmetric Grid").clicked() {
-                    self.regenerate_grid();
-                }
-                if ui.button("Shuffle Photos").clicked() {
-                    self.shuffle_photos();
-                }
-
-                ui.separator();
-                ui.label("A4:");
-                let prev_orient = self.orientation;
-                egui::ComboBox::from_id_salt("orientation_box")
-                    .selected_text(match self.orientation {
-                        Orientation::Portrait => "Portrait",
-                        Orientation::Landscape => "Landscape",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.orientation, Orientation::Portrait, "Portrait");
-                        ui.selectable_value(
-                            &mut self.orientation,
-                            Orientation::Landscape,
-                            "Landscape",
-                        );
-                    });
-                if self.orientation != prev_orient {
-                    self.regenerate_grid();
-                }
-
-                ui.label("Margin:");
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut self.margin_mm)
-                            .range(0.0..=30.0)
-                            .speed(0.5)
-                            .suffix(" mm"),
-                    )
-                    .changed()
-                {
-                    self.regenerate_grid();
-                }
-
-                ui.label("Gap:");
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut self.gutter_mm)
-                            .range(0.0..=20.0)
-                            .speed(0.5)
-                            .suffix(" mm"),
-                    )
-                    .changed()
-                {
-                    self.regenerate_grid();
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Export A4 (300 PPI)").clicked() {
-                        self.export_collage();
-                    }
-                });
-            });
-            ui.add_space(4.0);
-        });
-
-        egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.add_space(2.0);
-            ui.label(&self.status);
-            ui.add_space(2.0);
-        });
-
-        egui::CentralPanel::no_frame()
-            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(43, 43, 43)))
-            .show(ui, |ui| {
-                let avail = ui.available_size();
-                let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click());
-
-                if self.slots.is_empty() || self.photos.is_empty() {
-                    return;
-                }
-
-                let (cw, ch) = self.canvas_size();
-                let pad = 20.0;
-                let scale = ((rect.width() - pad * 2.0) / cw as f32)
-                    .min((rect.height() - pad * 2.0) / ch as f32)
-                    .max(0.01);
-
-                let pw = cw as f32 * scale;
-                let ph = ch as f32 * scale;
-                let ox = rect.center().x - pw * 0.5;
-                let oy = rect.center().y - ph * 0.5;
-
-                let painter = ui.painter_at(rect);
-                let page_rect =
-                    egui::Rect::from_min_size(egui::pos2(ox, oy), egui::vec2(pw, ph));
-                painter.rect_filled(page_rect, 0.0, egui::Color32::WHITE);
-
-                let mut screen_boxes = Vec::with_capacity(self.slots.len());
-
-                for (idx, slot) in self.slots.iter().enumerate() {
-                    let s_rect = egui::Rect::from_min_size(
-                        egui::pos2(ox + slot.x as f32 * scale, oy + slot.y as f32 * scale),
-                        egui::vec2(slot.w as f32 * scale, slot.h as f32 * scale),
-                    );
-                    screen_boxes.push(s_rect);
-
-                    let photo = &self.photos[self.slot_assignment[idx]];
-                    let slot_aspect = slot.w as f32 / slot.h.max(1) as f32;
-                    let anchor = CROP_ANCHORS[self.crop_indices[idx]];
-                    let (u0, v0, u1, v1) = compute_crop_uv(photo.aspect, slot_aspect, anchor);
-                    let uv =
-                        egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
-
-                    painter.image(photo.texture.id(), s_rect, uv, egui::Color32::WHITE);
-                }
-
-                if let Some(sel) = self.selected_slot {
-                    if let Some(&sel_rect) = screen_boxes.get(sel) {
-                        painter.rect_stroke(
-                            sel_rect,
-                            0.0,
-                            egui::Stroke::new(4.0, egui::Color32::from_rgb(0, 168, 255)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                }
-
-                // Left-click: select / swap two slots
-                if response.clicked() {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        let clicked = screen_boxes.iter().position(|r| r.contains(pos));
-                        match (self.selected_slot, clicked) {
-                            (_, None) => {
-                                self.selected_slot = None;
-                            }
-                            (None, Some(idx)) => {
-                                self.selected_slot = Some(idx);
-                                self.status = "Now click a second photo to swap them.".into();
-                            }
-                            (Some(a), Some(b)) if a == b => {
-                                self.selected_slot = None;
-                                self.status = "Selection cleared.".into();
-                            }
-                            (Some(a), Some(b)) => {
-                                self.slot_assignment.swap(a, b);
-                                self.selected_slot = None;
-                                self.status = "Swapped photos.".into();
-                            }
-                        }
-                    }
-                }
-
-                // Right-click: cycle focal crop anchor
-                if response.secondary_clicked() {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        if let Some(idx) = screen_boxes.iter().position(|r| r.contains(pos)) {
-                            self.crop_indices[idx] =
-                                (self.crop_indices[idx] + 1) % CROP_ANCHORS.len();
-                        }
-                    }
-                }
-            });
-    }
-}
-
-fn main() -> eframe::Result {
+/// Open the interactive editor.
+///
+/// # What it does
+/// Configures the window (title, size, minimum size) and hands control to eframe, which calls
+/// [`app::CollageApp::ui`] on every frame. The log store is moved into the app so the activity
+/// panel shows the same lines the terminal prints.
+///
+/// # How to use
+/// Reached when `--export` is not passed; photos given on the command line are loaded immediately.
+///
+/// # Output
+/// [`ExitCode::SUCCESS`] after the window closes normally, [`ExitCode::FAILURE`] if a window could
+/// not be created (missing GPU driver, headless session, …) — with a hint for that case.
+fn run_gui(config: Config, logs: Arc<LogStore>) -> ExitCode {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1080.0, 840.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 900.0])
+            .with_min_inner_size([760.0, 580.0])
+            .with_title("A4 Editorial Collage Builder"),
         ..Default::default()
     };
-    eframe::run_native(
+
+    let result = eframe::run_native(
         "A4 Editorial Collage Builder",
         options,
-        Box::new(|_cc| Ok(Box::new(CollageApp::default()))),
-    )
-}
+        Box::new(move |cc| Ok(Box::new(app::CollageApp::new(cc, config, logs)))),
+    );
 
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error!("cannot open a window: {err}");
+            error!("hint: a GPU/driver supporting Vulkan, Metal, DX12 or OpenGL is required");
+            error!("hint: on a remote/headless session, use --export instead of the editor");
+            ExitCode::FAILURE
+        }
+    }
+}

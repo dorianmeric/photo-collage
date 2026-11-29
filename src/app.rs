@@ -1,0 +1,1936 @@
+//! Interactive front-end: preview the grid, swap photos by click *or* drag-and-drop, export.
+//!
+//! Design notes that are easy to miss when reading the code:
+//!
+//! * Loading and exporting run on worker threads and stream [`LoadMsg`]/[`ExportMsg`] back over a
+//!   channel. The UI polls them every frame, so the window keeps repainting and the user sees
+//!   progress instead of a frozen app.
+//! * A drag does not touch the layout until the mouse button is released. While the finger is
+//!   down, [`CollageApp::preview_photo_index`] *pretends* the swap already happened, which is what
+//!   gives the "see the result before you commit" behaviour.
+//! * Everything the user might need to know ends up in three places: the status bar (one line +
+//!   hint), the activity log panel (full history) and stderr (when `-v` is passed).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use image::GenericImageView;
+use log::{debug, error, info, warn};
+use rayon::prelude::*;
+
+use crate::cli::Config;
+use crate::grid::{self, Layout, MAX_DPI, MIN_DPI, Orientation};
+use crate::logging::{self, Entry, LogStore};
+use crate::render::{self, CROP_ANCHOR_NAMES, CROP_ANCHORS};
+
+/// Page shadow/dark backing behind the sheet.
+const BACKDROP: egui::Color32 = egui::Color32::from_rgb(28, 28, 30);
+/// Selection outline and drag source outline.
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0, 168, 255);
+/// The cell a drag would drop into.
+const DROP_GREEN: egui::Color32 = egui::Color32::from_rgb(80, 220, 130);
+/// Success text.
+const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(120, 220, 150);
+/// Warning text.
+const WARN_YELLOW: egui::Color32 = egui::Color32::from_rgb(235, 190, 80);
+/// Error text.
+const ERROR_RED: egui::Color32 = egui::Color32::from_rgb(240, 110, 110);
+/// Secondary/annotation text.
+const MUTED: egui::Color32 = egui::Color32::from_rgb(155, 155, 162);
+/// Longest edge of the preview texture. Big enough to look sharp on a 4K screen, small enough to
+/// keep 12 textures in memory.
+const PREVIEW_MAX_EDGE: u32 = 1200;
+/// Above this resolution the toolbar starts advising against it: the page alone is ~105 MB at
+/// 600 ppi, and the tiles roughly double that while rendering.
+const WARN_DPI: u32 = 600;
+
+/// One photo as the GUI knows it: where it came from, its preview texture and its shape.
+struct PhotoItem {
+    path: PathBuf,
+    texture: egui::TextureHandle,
+    /// width / height of the *oriented* image, used for aspect matching and the preview crop.
+    aspect: f32,
+}
+
+/// A drag in progress: which cell was grabbed, and which cell is currently underneath the cursor.
+#[derive(Clone, Copy, Debug)]
+struct DragState {
+    /// Cell the drag started from (never changes during a drag).
+    source: usize,
+    /// Cell the cursor is over right now, if it is a *different* cell. `None` means "dropped
+    /// outside" and the release will cancel instead of swapping.
+    target: Option<usize>,
+}
+
+/// Severity of the one-line status message.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Severity {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// The one-line status message plus an optional "how to fix it" hint.
+#[derive(Clone, Debug)]
+struct Status {
+    severity: Severity,
+    text: String,
+    hint: Option<String>,
+}
+
+impl Status {
+    /// Neutral, in-progress or instructional message.
+    fn info(text: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Info,
+            text: text.into(),
+            hint: None,
+        }
+    }
+
+    /// Something the user asked for worked.
+    fn success(text: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Success,
+            text: text.into(),
+            hint: None,
+        }
+    }
+
+    /// Recoverable problem: the app keeps going, but the user should know.
+    fn warning(text: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Warning,
+            text: text.into(),
+            hint: None,
+        }
+    }
+
+    /// Hard failure with advice attached.
+    fn error(text: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Error,
+            text: text.into(),
+            hint: Some(hint.into()),
+        }
+    }
+
+    /// Attach (or replace) the hint line.
+    fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+}
+
+/// Message from the photo-loading thread.
+enum LoadMsg {
+    /// One photo decoded successfully and ready to become a texture.
+    Item {
+        /// Position in the original argument list. Decoding is parallel, so this is what keeps
+        /// `photos` in the order the user gave them (and therefore `--seed` reproducible).
+        index: usize,
+        path: PathBuf,
+        aspect: f32,
+        image: egui::ColorImage,
+    },
+    /// One photo could not be read; `reason` is user-facing.
+    Failed { path: PathBuf, reason: String },
+    /// All photos have been attempted; carries the final tally.
+    Finished { ok: usize, failed: usize },
+}
+
+/// Message from the export thread.
+enum ExportMsg {
+    /// A tile finished rendering (`done` of `total`).
+    Progress { done: usize, total: usize },
+    /// Page written to disk.
+    Finished {
+        bytes: u64,
+        elapsed: Duration,
+        failures: Vec<String>,
+    },
+    /// Page could not be written at all.
+    Failed { reason: String },
+}
+
+/// Background work currently in flight. Exactly one job can run at a time.
+enum Job {
+    Loading {
+        rx: Receiver<LoadMsg>,
+        done: usize,
+        total: usize,
+        failed: usize,
+    },
+    Exporting {
+        rx: Receiver<ExportMsg>,
+        done: usize,
+        total: usize,
+        path: PathBuf,
+    },
+}
+
+impl Job {
+    /// Short caption for the busy overlay.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Loading { .. } => "Reading photos",
+            Self::Exporting { .. } => "Rendering the page",
+        }
+    }
+
+    /// Completion fraction in `0.0..=1.0`.
+    fn progress(&self) -> f32 {
+        let (done, total) = match self {
+            Self::Loading { done, total, .. } | Self::Exporting { done, total, .. } => {
+                (*done, *total)
+            }
+        };
+        if total == 0 {
+            0.0
+        } else {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    /// One line of detail under the progress bar (counts, destination, failures).
+    fn detail(&self) -> String {
+        match self {
+            Self::Loading {
+                done,
+                total,
+                failed,
+                ..
+            } => {
+                if *failed == 0 {
+                    format!("{done} of {total}")
+                } else {
+                    format!("{done} of {total} · {failed} unreadable")
+                }
+            }
+            Self::Exporting {
+                done, total, path, ..
+            } => format!("{done} of {total} cells → {}", path.display()),
+        }
+    }
+}
+
+/// The application state.
+pub struct CollageApp {
+    /// Loaded photos in argument order. Empty until a load finishes.
+    photos: Vec<PhotoItem>,
+    /// Photos decoded by the current load, tagged with their argument index so they can be sorted
+    /// back into the order the user gave them.
+    incoming: Vec<(usize, PhotoItem)>,
+    /// Current grid + assignment + crop anchors.
+    layout: Layout,
+    /// Paper orientation.
+    orientation: Orientation,
+    /// Page margin in millimetres.
+    margin_mm: f32,
+    /// Gap between cells in millimetres.
+    gap_mm: f32,
+    /// Print resolution.
+    dpi: u32,
+    /// Seed for the *next* layout (`None` = draw a fresh random one).
+    seed: Option<u64>,
+    /// Seed used by the layout currently on screen, shown in the toolbar and logged so the grid
+    /// can be reproduced with `--seed`.
+    last_seed: Option<u64>,
+    /// First cell of a click-to-swap, or `None`.
+    selection: Option<usize>,
+    /// Active drag, or `None`.
+    drag: Option<DragState>,
+    /// One-line status for the status bar.
+    status: Status,
+    /// Background job in flight, if any.
+    job: Option<Job>,
+    /// Where the next export goes (`--output`, or wherever the user last saved).
+    output_path: Option<PathBuf>,
+    /// Reasons collected while loading, summarised when the load finishes.
+    failed_photos: Vec<String>,
+    /// Shared log ring buffer (also written by the logger).
+    logs: Arc<LogStore>,
+    /// Revision of the buffer that `log_snapshot` reflects.
+    log_revision: u64,
+    /// Cached copy of the log for painting (refreshed only when the revision changes).
+    log_snapshot: Vec<Entry>,
+    /// Whether the activity log panel is open.
+    show_log: bool,
+    /// When true the log panel hides Info/Debug/Trace lines.
+    log_errors_only: bool,
+}
+
+impl CollageApp {
+    /// Create the app from a validated [`Config`], wiring up the log buffer.
+    ///
+    /// # What it does
+    /// Seeds every field from the CLI, switches to the dark theme (photos look better on it), and
+    /// immediately starts loading the photos passed on the command line.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// eframe::run_native("app", options, Box::new(move |cc| Ok(Box::new(CollageApp::new(cc, config, logs)))))
+    /// ```
+    ///
+    /// # Output
+    /// A ready-to-paint `CollageApp`; no I/O happens synchronously (loading is on a worker thread).
+    pub fn new(cc: &eframe::CreationContext, config: Config, logs: Arc<LogStore>) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        let mut status = if config.photos.is_empty() {
+            Status::info("Select 6–12 photos to begin. Drag one photo onto another to swap them.")
+                .with_hint("Right-click a photo to change which part of it is kept.")
+        } else {
+            Status::info(format!("Loading {} photo(s) …", config.photos.len()))
+        };
+
+        // A high `--dpi` is legitimate but expensive; say so instead of letting the user wonder why
+        // the export takes a minute.
+        if config.dpi > WARN_DPI {
+            let (width, height) = config.canvas_px();
+            status = Status::warning(format!(
+                "{} ppi means a {width}×{height} px page ({:.0} MB per page in memory).",
+                config.dpi,
+                page_memory_mb(width, height)
+            ))
+            .with_hint(
+                "300 ppi is print quality for A4; go higher only for large-format printing.",
+            );
+        }
+
+        let mut app = Self {
+            photos: Vec::new(),
+            incoming: Vec::new(),
+            layout: Layout::default(),
+            orientation: config.orientation,
+            margin_mm: config.margin_mm,
+            gap_mm: config.gap_mm,
+            dpi: config.dpi,
+            seed: config.seed,
+            last_seed: config.seed,
+            selection: None,
+            drag: None,
+            status,
+            job: None,
+            output_path: config.output.clone(),
+            failed_photos: Vec::new(),
+            logs,
+            log_revision: 0,
+            log_snapshot: Vec::new(),
+            show_log: config.dpi > WARN_DPI,
+            log_errors_only: false,
+        };
+
+        if !config.photos.is_empty() {
+            app.start_load(&cc.egui_ctx, config.photos);
+        }
+        info!(
+            "ready: {} ({} PPI, margin {} mm, gap {} mm)",
+            app.orientation.label(),
+            app.dpi,
+            app.margin_mm,
+            app.gap_mm
+        );
+        app
+    }
+
+    // ---------------------------------------------------------------- geometry helpers
+
+    /// Export canvas size in pixels for the current orientation and DPI.
+    fn canvas_px(&self) -> (u32, u32) {
+        self.orientation.canvas_px(self.dpi)
+    }
+
+    /// Page margin in pixels at the current DPI.
+    fn margin_px(&self) -> u32 {
+        grid::mm_to_px(self.margin_mm, self.dpi)
+    }
+
+    /// Gap between cells in pixels at the current DPI.
+    fn gutter_px(&self) -> u32 {
+        grid::mm_to_px(self.gap_mm, self.dpi)
+    }
+
+    /// Paths of the loaded photos, in load order (the indexing the layout refers to).
+    fn photo_paths(&self) -> Vec<PathBuf> {
+        self.photos.iter().map(|photo| photo.path.clone()).collect()
+    }
+
+    /// Which photo to draw in a cell, *including* the uncommitted drag preview.
+    ///
+    /// # What it does
+    /// If a drag is hovering over another cell, reports the swapped photo for both the source and
+    /// the hovered cell — so the user sees the result of the swap before releasing the mouse. The
+    /// layout itself is only mutated on release (see [`Self::update_drag`]).
+    ///
+    /// # How to use
+    /// Every paint of the grid goes through this instead of `layout.photo_for_slot`.
+    ///
+    /// # Output
+    /// A valid index into `self.photos`.
+    fn preview_photo_index(&self, slot: usize) -> usize {
+        // `min` is a belt-and-braces guard: painting indexes `photos` unconditionally.
+        let last_valid = self.photos.len().saturating_sub(1);
+        if let Some(drag) = &self.drag
+            && let Some(target) = drag.target
+        {
+            if slot == drag.source {
+                return self.layout.photo_for_slot(target).min(last_valid);
+            }
+            if slot == target {
+                return self.layout.photo_for_slot(drag.source).min(last_valid);
+            }
+        }
+        self.layout.photo_for_slot(slot).min(last_valid)
+    }
+
+    // ---------------------------------------------------------------- background work
+
+    /// Kick off a background load of `paths`.
+    ///
+    /// # What it does
+    /// Spawns a named worker thread that decodes every photo in parallel (rayon), applies EXIF
+    /// orientation, makes a bounded-size preview and streams the results back as [`LoadMsg`]s.
+    /// Texts can only be created on the UI thread, so the worker ships raw pixels.
+    ///
+    /// # How to use
+    /// Called by [`Self::pick_photos`] and from [`Self::new`] for CLI-supplied photos.
+    ///
+    /// # Output
+    /// Sets `self.job` to a loading job; results arrive in [`Self::poll_jobs`].
+    fn start_load(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if self.job.is_some() {
+            self.status = Status::warning("Still busy — wait for the current job to finish.");
+            return;
+        }
+        if paths.is_empty() {
+            self.status = Status::info("No photos selected — nothing changed.");
+            return;
+        }
+
+        let total = paths.len();
+        info!("loading {total} photo(s)");
+        let (tx, rx) = channel();
+        let worker_ctx = ctx.clone();
+        let spawn = std::thread::Builder::new()
+            .name("photo-loader".to_string())
+            .spawn(move || {
+                // `Sender` is shared by the rayon workers through a mutex so sends stay ordered.
+                let tx = Mutex::new(tx);
+                let ok = AtomicUsize::new(0);
+                let failed = AtomicUsize::new(0);
+
+                paths.par_iter().enumerate().for_each(|(index, path)| {
+                    let result = decode_preview(path);
+                    let sender = tx.lock().expect("loader channel poisoned");
+                    match result {
+                        Ok((aspect, image)) => {
+                            ok.fetch_add(1, Ordering::Relaxed);
+                            let _ = sender.send(LoadMsg::Item {
+                                index,
+                                path: path.clone(),
+                                aspect,
+                                image,
+                            });
+                        }
+                        Err(reason) => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            let _ = sender.send(LoadMsg::Failed {
+                                path: path.clone(),
+                                reason,
+                            });
+                        }
+                    }
+                    drop(sender); // release the mutex before asking for a repaint
+                    worker_ctx.request_repaint();
+                });
+
+                let _ = tx
+                    .lock()
+                    .expect("loader channel poisoned")
+                    .send(LoadMsg::Finished {
+                        ok: ok.into_inner(),
+                        failed: failed.into_inner(),
+                    });
+                worker_ctx.request_repaint();
+            });
+
+        match spawn {
+            Ok(_) => {
+                self.failed_photos.clear();
+                self.job = Some(Job::Loading {
+                    rx,
+                    done: 0,
+                    total,
+                    failed: 0,
+                });
+                self.status = Status::info(format!("Reading {total} photo(s) …"))
+                    .with_hint("Large files take a moment; the window stays responsive.");
+            }
+            Err(err) => {
+                self.report_error("Cannot start the photo reader", &err.to_string());
+            }
+        }
+    }
+
+    /// Kick off a background export of the current layout to `path`.
+    ///
+    /// # What it does
+    /// Snapshots the layout into [`render::TileJob`]s, then renders and saves on a worker thread.
+    /// Because the snapshot is taken up front, changing the layout while the export runs cannot
+    /// corrupt the file.
+    ///
+    /// # How to use
+    /// [`Self::export_clicked`] calls this with the preset path; [`Self::pick_output_and_export`]
+    /// calls it after the save dialog.
+    ///
+    /// # Output
+    /// Sets `self.job` to an exporting job; completion updates the status bar and the log.
+    fn start_export(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.job.is_some() {
+            self.status = Status::warning("Still busy — wait for the current job to finish.");
+            return;
+        }
+        if self.layout.is_empty() || self.photos.is_empty() {
+            self.status = Status::warning("Nothing to export yet — load some photos first.")
+                .with_hint("Click 'Select Photos', then 'Export A4'.");
+            return;
+        }
+
+        let jobs = render::jobs_for(&self.layout, &self.photo_paths());
+        let total = jobs.len();
+        let canvas = self.canvas_px();
+        let dpi = self.dpi;
+        info!(
+            "exporting {total} cells to {} at {dpi} PPI ({}×{} px)",
+            path.display(),
+            canvas.0,
+            canvas.1
+        );
+
+        let (tx, rx) = channel();
+        let worker_ctx = ctx.clone();
+        let worker_path = path.clone();
+        let spawn = std::thread::Builder::new()
+            .name("collage-exporter".to_string())
+            .spawn(move || {
+                let started = Instant::now();
+                // The progress closure only borrows `tx`/`worker_ctx`, so they stay usable after
+                // the render call returns.
+                let outcome = render::render_collage(&jobs, canvas, |done, total| {
+                    let _ = tx.send(ExportMsg::Progress { done, total });
+                    worker_ctx.request_repaint();
+                });
+
+                for failure in &outcome.failures {
+                    warn!("{failure}");
+                }
+
+                match render::save_image(&outcome.canvas, &worker_path, dpi) {
+                    Ok(bytes) => {
+                        let _ = tx.send(ExportMsg::Finished {
+                            bytes,
+                            elapsed: started.elapsed(),
+                            failures: outcome.failures,
+                        });
+                    }
+                    Err(reason) => {
+                        let _ = tx.send(ExportMsg::Failed { reason });
+                    }
+                }
+                worker_ctx.request_repaint();
+            });
+
+        match spawn {
+            Ok(_) => {
+                self.job = Some(Job::Exporting {
+                    rx,
+                    done: 0,
+                    total,
+                    path,
+                });
+                self.status = Status::info(format!("Rendering {total} cells at {dpi} PPI …"))
+                    .with_hint(
+                        "The file appears next to its destination when rendering finishes; keep the window open.",
+                    );
+            }
+            Err(err) => self.report_error("Cannot start the exporter", &err.to_string()),
+        }
+    }
+
+    /// Drain whatever the worker threads have produced since the last frame.
+    ///
+    /// # What it does
+    /// Pulls messages without blocking, applies them (creating textures, updating progress,
+    /// reporting failures) and clears the job once the worker says it is done.
+    ///
+    /// # How to use
+    /// Called once at the top of every frame from [`eframe::App::ui`].
+    ///
+    /// # Output
+    /// Mutates `photos`, `layout`, `status`, `job` and the log; requests repaints as needed.
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        let Some(mut job) = self.job.take() else {
+            return;
+        };
+        let mut keep_running = true;
+
+        match &mut job {
+            Job::Loading {
+                rx, done, failed, ..
+            } => loop {
+                match rx.try_recv() {
+                    Ok(LoadMsg::Item {
+                        index,
+                        path,
+                        aspect,
+                        image,
+                    }) => {
+                        *done += 1;
+                        self.add_photo(ctx, index, path, aspect, image);
+                    }
+                    Ok(LoadMsg::Failed { path, reason }) => {
+                        *done += 1;
+                        *failed += 1;
+                        self.report_photo_failure(&path, &reason);
+                    }
+                    Ok(LoadMsg::Finished {
+                        ok,
+                        failed: failures,
+                    }) => {
+                        keep_running = false;
+                        self.finish_loading(ok, failures);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        // Worker died mid-load (panic). Tell the user instead of hanging at 50%.
+                        keep_running = false;
+                        self.report_error(
+                            "The photo reader stopped unexpectedly",
+                            "a worker thread panicked",
+                        );
+                        break;
+                    }
+                }
+            },
+            Job::Exporting {
+                rx,
+                done,
+                total,
+                path,
+            } => loop {
+                match rx.try_recv() {
+                    Ok(ExportMsg::Progress {
+                        done: finished,
+                        total: cells,
+                    }) => {
+                        *done = finished;
+                        *total = cells;
+                    }
+                    Ok(ExportMsg::Finished {
+                        bytes,
+                        elapsed,
+                        failures,
+                    }) => {
+                        keep_running = false;
+                        self.finish_export(path, bytes, elapsed, failures);
+                        break;
+                    }
+                    Ok(ExportMsg::Failed { reason }) => {
+                        keep_running = false;
+                        let target = path.display().to_string();
+                        self.report_error(&format!("Cannot save {target}"), &reason);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        keep_running = false;
+                        self.report_error(
+                            "The exporter stopped unexpectedly",
+                            "a worker thread panicked",
+                        );
+                        break;
+                    }
+                }
+            },
+        }
+
+        if keep_running {
+            self.job = Some(job);
+        }
+    }
+
+    /// Store one decoded photo as a texture and append it to the photo list.
+    ///
+    /// # What it does
+    /// Textures must be created on the UI thread, which is why the worker sends raw
+    /// [`egui::ColorImage`]s and this function turns them into GPU resources.
+    ///
+    /// # How to use
+    /// Called for every [`LoadMsg::Item`] in [`Self::poll_jobs`].
+    ///
+    /// # Output
+    /// Queues one [`PhotoItem`] in `incoming`, in argument order.
+    fn add_photo(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        path: PathBuf,
+        aspect: f32,
+        image: egui::ColorImage,
+    ) {
+        let name = format!("photo-{index}-{}", path.display());
+        let texture = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+        debug!("prepared {} (aspect {aspect:.2})", path.display());
+        // Collected out of order because decoding runs in parallel; sorted in `finish_loading`.
+        self.incoming.push((
+            index,
+            PhotoItem {
+                path,
+                texture,
+                aspect,
+            },
+        ));
+    }
+
+    /// Wrap up a finished load: build the first layout and report the outcome.
+    ///
+    /// # What it does
+    /// Turns the raw ok/failed tally into a status message that says what happened *and* what to
+    /// do next, opens the log panel when files were skipped, and generates the grid.
+    ///
+    /// # How to use
+    /// Called once per load from [`Self::poll_jobs`] when the worker reports completion.
+    ///
+    /// # Output
+    /// Fills `self.layout` (via [`Self::regenerate_layout`]) and sets the status bar.
+    fn finish_loading(&mut self, ok: usize, failed: usize) {
+        self.job = None;
+
+        // Restore argument order: `incoming` is filled in completion order, which would make the
+        // same `--seed` produce different tie-breaks (and therefore a different collage) each run.
+        self.incoming.sort_by_key(|(index, _)| *index);
+        self.photos = self.incoming.drain(..).map(|(_, photo)| photo).collect();
+
+        if ok == 0 {
+            self.status = Status::error(
+                "None of the selected files could be read.",
+                "check they are ordinary JPEG/PNG/WebP/TIFF photos (RAW files are not supported)",
+            );
+            self.show_log = true;
+            error!("load finished with 0 usable photos ({failed} failed)");
+            return;
+        }
+
+        self.regenerate_layout();
+
+        if failed == 0 {
+            info!("loaded {ok} photo(s)");
+            self.status = Status::success(format!("Loaded {ok} photo(s).")).with_hint(
+                "Drag one photo onto another to swap them; right-click to change its crop.",
+            );
+        } else {
+            warn!("loaded {ok} photo(s), skipped {failed}");
+            self.status = Status::warning(format!(
+                "Loaded {ok} photo(s) and skipped {failed} unreadable file(s)."
+            ))
+            .with_hint("The activity log lists each skipped file and why.");
+            self.show_log = true;
+        }
+    }
+
+    /// Wrap up a finished export: log size/time and report the outcome.
+    ///
+    /// # What it does
+    /// Converts the worker's byte count and duration into a readable success message, and turns
+    /// per-cell failures into a warning that points at the log panel.
+    ///
+    /// # How to use
+    /// Called once per export from [`Self::poll_jobs`].
+    ///
+    /// # Output
+    /// Clears `self.job` and sets the status bar.
+    fn finish_export(&mut self, path: &Path, bytes: u64, elapsed: Duration, failures: Vec<String>) {
+        self.job = None;
+        let kb = bytes as f64 / 1024.0;
+        info!(
+            "wrote {} ({kb:.0} KB) in {:.1} s using {} photo(s)",
+            path.display(),
+            elapsed.as_secs_f32(),
+            self.photos.len()
+        );
+
+        if failures.is_empty() {
+            self.status = Status::success(format!(
+                "Saved {} — {kb:.0} KB at {} PPI.",
+                path.display(),
+                self.dpi
+            ))
+            .with_hint(
+                "The file is tagged at the print resolution, so a print dialog sizes it as A4.",
+            );
+        } else {
+            for failure in &failures {
+                warn!("{failure}");
+            }
+            self.status = Status::warning(format!(
+                "Saved {} but {} photo(s) could not be rendered.",
+                path.display(),
+                failures.len()
+            ))
+            .with_hint("Those cells are white; the activity log names the files.");
+            self.show_log = true;
+        }
+    }
+
+    /// Record a photo that could not be decoded.
+    ///
+    /// # What it does
+    /// Logs one warning plus hints, and remembers the file so the end-of-load summary can mention
+    /// how many were skipped.
+    ///
+    /// # How to use
+    /// Called for every [`LoadMsg::Failed`] in [`Self::poll_jobs`].
+    ///
+    /// # Output
+    /// Appends to `self.failed_photos`; the log gets a warning and (at debug level) the hints.
+    fn report_photo_failure(&mut self, path: &Path, reason: &str) {
+        warn!("skipping {}: {reason}", path.display());
+        let hints = render::hints_for(reason);
+        for hint in &hints {
+            debug!("hint: {hint}");
+        }
+        self.failed_photos
+            .push(format!("{} — {reason}", path.display()));
+    }
+
+    /// Report a hard failure: log it, colour the status bar red and open the log panel.
+    ///
+    /// # What it does
+    /// The single funnel for "something went wrong", so the three feedback channels (stderr, status
+    /// bar, log panel) never disagree about what happened.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// self.report_error("Cannot save collage.jpg", &reason);
+    /// ```
+    ///
+    /// # Output
+    /// Sets the status bar to [`Severity::Error`] with the first available hint, and reveals the log.
+    fn report_error(&mut self, what: &str, reason: &str) {
+        error!("{what}: {reason}");
+        let hints = render::hints_for(reason);
+        for hint in &hints {
+            info!("hint: {hint}");
+        }
+        let hint = hints
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "See the activity log for details.".to_string());
+        self.status = Status::error(format!("{what}: {reason}"), hint);
+        self.show_log = true;
+        self.job = None;
+    }
+
+    // ---------------------------------------------------------------- layout actions
+
+    /// (Re)generate the grid for the currently loaded photos.
+    ///
+    /// # What it does
+    /// Uses `self.seed` if set (so `--seed` reproduces a grid) and *consumes* it, meaning a later
+    /// "New Layout" picks a fresh random seed. Keeps the used seed in `last_seed` for display.
+    ///
+    /// # How to use
+    /// Called after loading, after the "New Layout" button, and whenever margin, gap or
+    /// orientation change. Manual swaps are intentionally discarded.
+    ///
+    /// # Output
+    /// Replaces `self.layout`, clears any selection/drag and sets the status bar.
+    fn regenerate_layout(&mut self) {
+        if self.photos.is_empty() {
+            self.layout = Layout::default();
+            return;
+        }
+
+        let aspects: Vec<f32> = self.photos.iter().map(|photo| photo.aspect).collect();
+        let (mut rng, used_seed) = grid::make_rng(self.seed.take());
+        self.last_seed = Some(used_seed);
+
+        let (canvas_w, canvas_h) = self.canvas_px();
+        self.layout = grid::build_layout(
+            &aspects,
+            (canvas_w, canvas_h),
+            self.margin_px(),
+            self.gutter_px(),
+            &mut rng,
+        );
+
+        self.selection = None;
+        self.drag = None;
+        info!(
+            "new layout: {} cells, {}×{} px at {} ppi, seed {used_seed} (reproduce with --seed {used_seed})",
+            self.layout.len(),
+            canvas_w,
+            canvas_h,
+            self.dpi
+        );
+        self.status = Status::info(format!(
+            "{} photos arranged at {} ppi ({}×{} px). Drag one onto another to swap; right-click to change the crop.",
+            self.photos.len(),
+            self.dpi,
+            canvas_w,
+            canvas_h
+        ));
+    }
+
+    /// Randomize the photo order without changing the grid shape.
+    ///
+    /// # What it does
+    /// Shuffles `layout.assignment` with a fresh random generator, which is the cheap "try another
+    /// combination" action people reach for before rerolling the whole grid.
+    ///
+    /// # How to use
+    /// The "Shuffle" toolbar button.
+    ///
+    /// # Output
+    /// Permutes the assignment, clears selection/drag and confirms in the status bar.
+    fn shuffle_photos(&mut self) {
+        if self.layout.is_empty() {
+            self.status = Status::warning("Nothing to shuffle yet — load some photos first.");
+            return;
+        }
+        let (mut rng, _) = grid::make_rng(None);
+        self.layout.shuffle(&mut rng);
+        self.selection = None;
+        self.drag = None;
+        info!("shuffled photo positions");
+        self.status = Status::success("Shuffled the photos; the grid shape is unchanged.");
+    }
+
+    /// Handle a single left-click on a cell (click-to-swap, kept alongside drag-and-drop).
+    ///
+    /// # What it does
+    /// First click selects, second click on another cell swaps, second click on the same cell
+    /// clears. This is the accessible alternative to dragging, and it is what people on trackpads
+    /// tend to use.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// self.handle_click(3); // user clicked cell 4
+    /// ```
+    ///
+    /// # Output
+    /// Updates `selection`, may swap two photos, and reports what happened.
+    fn handle_click(&mut self, slot: usize) {
+        match self.selection {
+            None => {
+                self.selection = Some(slot);
+                debug!("selected cell {}", slot + 1);
+                self.status = Status::info(format!(
+                    "Cell {} selected — click another cell to swap, or drag one photo onto another.",
+                    slot + 1
+                ));
+            }
+            Some(selected) if selected == slot => {
+                self.selection = None;
+                debug!("selection cleared");
+                self.status = Status::info("Selection cleared.");
+            }
+            Some(selected) => {
+                self.layout.swap(selected, slot);
+                self.selection = None;
+                info!("swapped cells {} and {}", selected + 1, slot + 1);
+                self.status =
+                    Status::success(format!("Swapped cells {} and {}.", selected + 1, slot + 1));
+            }
+        }
+    }
+
+    /// Advance the crop anchor of one cell (right-click).
+    ///
+    /// # What it does
+    /// Cycles centre → top → bottom → left → right for that cell only, which is how you stop a
+    /// head from being cut off in a tall slot.
+    ///
+    /// # How to use
+    /// Called from the right-click handler in [`Self::handle_slot_interactions`].
+    ///
+    /// # Output
+    /// Updates `layout.crop[slot]` and names the new anchor in the status bar.
+    fn cycle_crop_anchor(&mut self, slot: usize) {
+        if slot >= self.layout.crop.len() {
+            return;
+        }
+        self.layout.cycle_crop(slot, CROP_ANCHORS.len());
+        let anchor_index = self.layout.crop[slot] % CROP_ANCHOR_NAMES.len();
+        let name = CROP_ANCHOR_NAMES[anchor_index];
+        debug!("cell {} crop anchor -> {name}", slot + 1);
+        self.status = Status::info(format!(
+            "Cell {} now keeps the {name} of its photo (right-click again to change).",
+            slot + 1
+        ));
+    }
+
+    /// Start a drag from a cell.
+    ///
+    /// # What it does
+    /// Records the source cell and clears any click-selection so the two interactions can't fight.
+    ///
+    /// # How to use
+    /// Called when egui reports `drag_started` for a cell.
+    ///
+    /// # Output
+    /// `self.drag` becomes `Some`, which switches rendering into "preview the swap" mode.
+    fn begin_drag(&mut self, slot: usize) {
+        self.selection = None;
+        self.drag = Some(DragState {
+            source: slot,
+            target: None,
+        });
+        debug!("drag started from cell {}", slot + 1);
+    }
+
+    /// Track the dragged cell under the cursor and commit (or cancel) the swap on release.
+    ///
+    /// # What it does
+    /// * While the button is held: finds which cell the cursor is over and stores it as the
+    ///   prospective target. Painting reads that through [`Self::preview_photo_index`], so the
+    ///   grid shows the swapped result live.
+    /// * On release: swaps the assignment if a valid, different target is under the cursor.
+    ///   Dropping on empty space (or back on the source) cancels and leaves the layout untouched.
+    /// * On abort: cancels the same way when the gesture is taken away from us — Escape, or the
+    ///   window losing focus while the button is still down. Without this the drag would live on
+    ///   invisibly and the *next* mouse release would commit a stale swap.
+    ///
+    /// # How to use
+    /// Called every frame from [`Self::handle_slot_interactions`] — it is a no-op unless a drag is
+    /// in progress.
+    ///
+    /// # Output
+    /// Updates `self.drag`, may permute `layout.assignment`, and reports the result.
+    fn update_drag(&mut self, ui: &egui::Ui, slot_rects: &[egui::Rect]) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+
+        // Which cell is under the cursor right now? Dropping onto the source itself is not a swap.
+        let pointer = ui.ctx().pointer_latest_pos();
+        drag.target = pointer
+            .and_then(|position| slot_rects.iter().position(|rect| rect.contains(position)))
+            .filter(|target| *target != drag.source);
+
+        // A held mouse should look held.
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+
+        // Only a primary-button release commits the swap: a right-click during a drag must not
+        // swap anything (right-click is the crop-cycle gesture).
+        let released = ui
+            .ctx()
+            .input(|input| input.pointer.button_released(egui::PointerButton::Primary));
+        // Escape, focus loss, or a button that is no longer down all mean "gesture over".
+        let aborted = ui.ctx().input(|input| {
+            !input.pointer.primary_down() || !input.focused || input.key_pressed(egui::Key::Escape)
+        });
+
+        if released {
+            let finished = self.drag.take().expect("drag state was just read");
+            match finished.target {
+                Some(target) => {
+                    self.layout.swap(finished.source, target);
+                    info!(
+                        "drag-swapped cells {} and {}",
+                        finished.source + 1,
+                        target + 1
+                    );
+                    self.status = Status::success(format!(
+                        "Swapped cells {} and {}.",
+                        finished.source + 1,
+                        target + 1
+                    ));
+                }
+                None => {
+                    debug!("drag cancelled, layout unchanged");
+                    self.status = Status::info(
+                        "Drag cancelled — drop a photo onto a different photo to swap them.",
+                    );
+                }
+            }
+        } else if aborted {
+            // Covers Escape, focus loss (Alt-Tab with the button down) and a release we never saw.
+            self.drag = None;
+            debug!("drag aborted (escape or focus loss), layout unchanged");
+            self.status = Status::info("Drag cancelled — the collage was left as it was.");
+        }
+    }
+
+    // ---------------------------------------------------------------- dialogs
+
+    /// Ask for photos with a native file dialog and load the choice.
+    ///
+    /// # What it does
+    /// Opens the OS picker (starting in the folder of the first loaded photo), clears the current
+    /// photos and starts a background load. Cancelling changes nothing.
+    ///
+    /// # How to use
+    /// The "Select Photos" toolbar button.
+    ///
+    /// # Output
+    /// Empties `photos`/`layout` and delegates to [`Self::start_load`], or reports the cancellation.
+    fn pick_photos(&mut self, ctx: &egui::Context) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Select photos for the collage")
+            .add_filter("Images", &["jpg", "jpeg", "png", "webp", "tif", "tiff"])
+            .add_filter("All files", &["*"]);
+        if let Some(directory) = self
+            .photos
+            .first()
+            .and_then(|photo| photo.path.parent().map(Path::to_path_buf))
+        {
+            dialog = dialog.set_directory(directory);
+        }
+
+        match dialog.pick_files() {
+            // Guard first so a cancelled, empty or busy selection never destroys the current collage.
+            Some(paths) if paths.is_empty() => {
+                self.status =
+                    Status::info("No photos selected — the current collage is unchanged.");
+            }
+            Some(_) if self.job.is_some() => {
+                self.status = Status::warning("Still busy — wait for the current job to finish.");
+            }
+            Some(paths) => {
+                info!("{} file(s) chosen", paths.len());
+                self.photos.clear();
+                self.incoming.clear();
+                self.layout = Layout::default();
+                self.start_load(ctx, paths);
+            }
+            None => {
+                debug!("photo selection cancelled");
+                self.status =
+                    Status::info("Selection cancelled — the current collage is unchanged.");
+            }
+        }
+    }
+
+    /// Export to the preset path, or ask for one when there is none.
+    ///
+    /// # What it does
+    /// Implements the "Export A4" button: with `--output` (or after a previous "Save as"), the file
+    /// is written straight to that path so repeat exports are one click.
+    ///
+    /// # How to use
+    /// The "Export A4" toolbar button.
+    ///
+    /// # Output
+    /// Starts an export job, or opens the save dialog.
+    fn export_clicked(&mut self, ctx: &egui::Context) {
+        match self.output_path.clone() {
+            Some(path) => self.start_export(ctx, path),
+            None => self.pick_output_and_export(ctx),
+        }
+    }
+
+    /// Ask where to save, then export there.
+    ///
+    /// # What it does
+    /// Suggests `A4-Collage-<timestamp>.jpg`, starts in the last used folder, and remembers the
+    /// choice so the next "Export A4" reuses it.
+    ///
+    /// # How to use
+    /// The "Save as…" button, or "Export A4" when no path is known yet.
+    ///
+    /// # Output
+    /// Starts an export job; cancelling leaves everything untouched.
+    fn pick_output_and_export(&mut self, ctx: &egui::Context) {
+        let suggested = format!("A4-Collage-{}.jpg", logging::utc_compact_timestamp());
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save the A4 collage")
+            .set_file_name(&suggested)
+            .add_filter("JPEG (print quality)", &["jpg", "jpeg"])
+            .add_filter("PNG (lossless)", &["png"]);
+        if let Some(directory) = self
+            .output_path
+            .as_ref()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+        {
+            dialog = dialog.set_directory(directory);
+        }
+
+        match dialog.save_file() {
+            Some(path) => {
+                let path = ensure_image_extension(path);
+                self.output_path = Some(path.clone());
+                self.start_export(ctx, path);
+            }
+            None => {
+                debug!("export cancelled");
+                self.status = Status::info("Export cancelled — nothing was written.");
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- painting
+
+    /// Copy the log buffer into the cached snapshot when new lines have arrived.
+    ///
+    /// # What it does
+    /// The buffer is behind a mutex; cloning it every frame would be wasteful, so this compares the
+    /// revision counter first.
+    ///
+    /// # How to use
+    /// Called once per frame before painting the log panel.
+    ///
+    /// # Output
+    /// Refreshes `log_snapshot`/`log_revision` when needed.
+    fn refresh_log_snapshot(&mut self) {
+        let revision = self.logs.revision();
+        if revision != self.log_revision {
+            self.log_snapshot = self.logs.entries();
+            self.log_revision = revision;
+        }
+    }
+
+    /// Paint the centred "no photos yet" instructions.
+    ///
+    /// # What it does
+    /// Fills the empty canvas with a short explanation of the three gestures (select, drag, right
+    /// click) so a first-time user does not have to read the README.
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] when there is nothing to draw.
+    ///
+    /// # Output
+    /// Draws text only.
+    fn paint_empty_state(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let center = rect.center();
+        painter.text(
+            center + egui::vec2(0.0, -70.0),
+            egui::Align2::CENTER_CENTER,
+            "No photos yet",
+            egui::FontId::proportional(30.0),
+            egui::Color32::from_rgb(205, 205, 210),
+        );
+        for (index, line) in [
+            "Click 'Select Photos' to choose 6–12 images.",
+            "Drag one photo onto another to swap them.",
+            "Right-click a photo to choose the part that is kept.",
+            "Photos are cropped, never stretched, and exported at print resolution.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            painter.text(
+                center + egui::vec2(0.0, -20.0 + index as f32 * 24.0),
+                egui::Align2::CENTER_CENTER,
+                *line,
+                egui::FontId::proportional(15.0),
+                MUTED,
+            );
+        }
+    }
+
+    /// Paint every photo into its cell, honouring the live drag preview.
+    ///
+    /// # What it does
+    /// For each cell: ask [`Self::preview_photo_index`] which photo belongs there *right now*,
+    /// compute the crop UVs that match what the exporter would do, and draw the texture. Then
+    /// overlays selection and drop-target highlights.
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] after interactions have been processed, so the preview
+    /// always reflects the latest hover state.
+    ///
+    /// # Output
+    /// Paints the grid plus 2 highlight outlines.
+    fn paint_slots(&self, painter: &egui::Painter, slot_rects: &[egui::Rect]) {
+        for (index, slot_rect) in slot_rects.iter().enumerate() {
+            let photo_index = self.preview_photo_index(index);
+            let photo = &self.photos[photo_index];
+            let slot = self.layout.slots[index];
+
+            // Crop to fill the cell without distorting the photo — identical maths to the export.
+            let anchor_index =
+                self.layout.crop.get(index).copied().unwrap_or(0) % CROP_ANCHORS.len();
+            let (u0, v0, u1, v1) =
+                render::compute_crop_uv(photo.aspect, slot.aspect(), CROP_ANCHORS[anchor_index]);
+            let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
+
+            painter.image(photo.texture.id(), *slot_rect, uv, egui::Color32::WHITE);
+        }
+
+        // Click-selection outline.
+        if let Some(selected) = self.selection
+            && let Some(rect) = slot_rects.get(selected)
+        {
+            painter.rect_stroke(
+                *rect,
+                0.0,
+                egui::Stroke::new(3.0, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // Drag source + drop target outlines.
+        if let Some(drag) = &self.drag {
+            if let Some(rect) = slot_rects.get(drag.source) {
+                painter.rect_stroke(
+                    *rect,
+                    0.0,
+                    egui::Stroke::new(3.0, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if let Some(target) = drag.target
+                && let Some(rect) = slot_rects.get(target)
+            {
+                // Tint + thick outline so the destination is obvious at a glance.
+                painter.rect_filled(
+                    *rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(80, 220, 130, 40),
+                );
+                painter.rect_stroke(
+                    *rect,
+                    0.0,
+                    egui::Stroke::new(5.0, DROP_GREEN),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+
+    /// Show a small floating hint next to the cursor while dragging.
+    ///
+    /// # What it does
+    /// Tells the user what releasing will do ("Release to swap cell 2 ↔ cell 5") or why nothing
+    /// will happen ("Drop onto another photo to swap").
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`]; no-op when no drag is active.
+    ///
+    /// # Output
+    /// Draws one popup-styled area at the pointer.
+    fn paint_drag_hint(&self, ui: &egui::Ui) {
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+            return;
+        };
+        let text = match drag.target {
+            Some(target) => format!(
+                "Release to swap cell {} ↔ cell {}",
+                drag.source + 1,
+                target + 1
+            ),
+            None => "Drop onto another photo to swap".to_string(),
+        };
+
+        egui::Area::new(egui::Id::unique("drag-hint"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(pointer + egui::vec2(18.0, 18.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new(text).strong());
+                });
+            });
+    }
+
+    /// Show the spinner + progress bar card while a background job runs.
+    ///
+    /// # What it does
+    /// Makes long operations legible: what is happening, how far along it is, and the destination.
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] with the page rectangle so the card floats over the sheet.
+    ///
+    /// # Output
+    /// Draws one foreground area; nothing when idle.
+    fn paint_busy_overlay(&self, ui: &egui::Ui, page: egui::Rect) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let label = job.label();
+        let detail = job.detail();
+        let progress = job.progress();
+
+        egui::Area::new(egui::Id::unique("busy-overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(page.center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(300.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new(label).strong());
+                    });
+                    ui.add(egui::ProgressBar::new(progress).show_percentage());
+                    ui.label(egui::RichText::new(detail).small().color(MUTED));
+                });
+            });
+    }
+
+    // ---------------------------------------------------------------- panels
+
+    /// Top toolbar: photo actions, paper options, export and log toggle.
+    ///
+    /// # What it does
+    /// All the controls live here. Buttons that cannot run right now (busy, or no photos) are
+    /// disabled rather than silently doing nothing, and every control carries a hover tooltip that
+    /// explains what it does.
+    ///
+    /// # How to use
+    /// Called once per frame from [`eframe::App::ui`], before the central panel.
+    ///
+    /// # Output
+    /// May start loads/exports, reroll the layout, or change paper settings.
+    fn toolbar_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let busy = self.job.is_some();
+        let has_photos = !self.photos.is_empty();
+
+        ui.add_space(6.0);
+        // Paper controls report "changed" through these so the grid can be rebuilt once, after the
+        // closure, instead of in the middle of laying widgets out.
+        let mut paper_changed = false;
+        let previous_orientation = self.orientation;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new("Select Photos"))
+                .on_hover_text("Choose 6–12 images (jpg, png, webp, tiff). Replaces the current set.")
+                .clicked()
+            {
+                self.pick_photos(ctx);
+            }
+            if ui
+                .add_enabled(!busy && has_photos, egui::Button::new("New Layout"))
+                .on_hover_text("Reroll the grid shape with a fresh random seed")
+                .clicked()
+            {
+                self.regenerate_layout();
+            }
+            if ui
+                .add_enabled(!busy && has_photos, egui::Button::new("Shuffle"))
+                .on_hover_text("Keep the grid, move the photos around")
+                .clicked()
+            {
+                self.shuffle_photos();
+            }
+
+            ui.separator();
+
+            ui.label("A4:");
+            egui::ComboBox::from_id_salt("orientation-box")
+                .selected_text(self.orientation.label())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.orientation, Orientation::Portrait, "Portrait");
+                    ui.selectable_value(
+                        &mut self.orientation,
+                        Orientation::Landscape,
+                        "Landscape",
+                    );
+                });
+
+            ui.label("Margin:");
+            let margin_changed = ui
+                .add_enabled(
+                    !busy,
+                    egui::DragValue::new(&mut self.margin_mm)
+                        .range(0.0..=40.0)
+                        .speed(0.5)
+                        .suffix(" mm"),
+                )
+                .on_hover_text("White border around the photos")
+                .changed();
+            paper_changed |= margin_changed;
+
+            ui.label("Gap:");
+            let gap_changed = ui
+                .add_enabled(
+                    !busy,
+                    egui::DragValue::new(&mut self.gap_mm)
+                        .range(0.0..=20.0)
+                        .speed(0.5)
+                        .suffix(" mm"),
+                )
+                .on_hover_text("Space between photos")
+                .changed();
+            paper_changed |= gap_changed;
+
+            // Export quality: drag (or click to type) any resolution between MIN_DPI and MAX_DPI.
+            ui.label("PPI:");
+            let dpi_changed = ui
+                .add_enabled(
+                    !busy,
+                    egui::DragValue::new(&mut self.dpi)
+                        .range(MIN_DPI..=MAX_DPI)
+                        .speed(10)
+                        .suffix(" ppi"),
+                )
+                .on_hover_text(format!(
+                    "Export resolution in pixels per inch.\n\
+                     300 is print quality, 150 makes small files, 600–1200 is for large prints.\n\
+                     Drag, or click and type a number ({MIN_DPI}–{MAX_DPI})."
+                ))
+                .changed();
+            paper_changed |= dpi_changed;
+
+            // Show the consequence of the chosen resolution immediately, before any export.
+            let (page_w, page_h) = self.canvas_px();
+            ui.label(
+                egui::RichText::new(format!("{page_w}×{page_h} px"))
+                    .small()
+                    .color(MUTED),
+            )
+            .on_hover_text(format!(
+                "The exported page: A4 {} at {} ppi.\n\
+                 Higher resolutions need more memory and time per export.",
+                self.orientation.label().to_lowercase(),
+                self.dpi
+            ));
+
+            ui.separator();
+            let seed_label = match self.last_seed {
+                Some(seed) => format!("seed {seed}"),
+                None => "seed –".to_string(),
+            };
+            ui.label(egui::RichText::new(seed_label).small().color(MUTED))
+                .on_hover_text("Layouts are random. Reproduce this one with --seed <number> on the command line.");
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!busy && has_photos, egui::Button::new("Export A4"))
+                    .on_hover_text(match &self.output_path {
+                        Some(path) => format!("Write the page to {}", path.display()),
+                        None => "Choose a file and write the page".to_string(),
+                    })
+                    .clicked()
+                {
+                    self.export_clicked(ctx);
+                }
+                if ui
+                    .add_enabled(!busy && has_photos, egui::Button::new("Save as…"))
+                    .on_hover_text("Pick a different destination for the next export")
+                    .clicked()
+                {
+                    self.pick_output_and_export(ctx);
+                }
+                let toggle = if self.show_log { "Hide Log" } else { "Show Log" };
+                if ui
+                    .button(toggle)
+                    .on_hover_text("Everything the app did, with reasons for anything that failed")
+                    .clicked()
+                {
+                    self.show_log = !self.show_log;
+                }
+            });
+        });
+
+        // Paper changes invalidate the grid, so reroll it once the controls are settled.
+        if paper_changed || self.orientation != previous_orientation {
+            if has_photos {
+                debug!(
+                    "paper settings changed ({} ppi), regenerating the grid",
+                    self.dpi
+                );
+            }
+            self.regenerate_layout();
+
+            // Warn before the user waits minutes for a 1200 ppi export.
+            if self.dpi > WARN_DPI {
+                let (width, height) = self.canvas_px();
+                self.status = Status::warning(format!(
+                    "{} ppi means a {width}×{height} px page ({:.0} MB per page in memory).",
+                    self.dpi,
+                    page_memory_mb(width, height)
+                ))
+                .with_hint(
+                    "300 ppi is print quality for A4; go higher only for large-format printing.",
+                );
+                self.show_log = true;
+            }
+        }
+        ui.add_space(6.0);
+    }
+
+    /// Bottom status bar: severity-tagged message, hint and a summary of the current page.
+    ///
+    /// # What it does
+    /// The fastest feedback channel: what just happened (left) and the current page setup (right),
+    /// plus an explicit hint line for anything that went wrong.
+    ///
+    /// # How to use
+    /// Called once per frame from [`eframe::App::ui`].
+    ///
+    /// # Output
+    /// Two compact rows of text.
+    fn status_contents(&mut self, ui: &mut egui::Ui) {
+        let (tag, colour) = match self.status.severity {
+            Severity::Info => ("info", MUTED),
+            Severity::Success => ("ok", OK_GREEN),
+            Severity::Warning => ("warn", WARN_YELLOW),
+            Severity::Error => ("error", ERROR_RED),
+        };
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(tag).small().strong().color(colour));
+            ui.label(&self.status.text);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(self.summary_text())
+                        .small()
+                        .color(MUTED),
+                );
+            });
+        });
+
+        if let Some(hint) = &self.status.hint {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("→ {hint}"))
+                        .small()
+                        .color(MUTED),
+                );
+            });
+        }
+        ui.add_space(4.0);
+    }
+
+    /// One-line summary of the current page setup for the status bar.
+    ///
+    /// # What it does
+    /// Reports photo count, orientation, DPI and pixel size so the print resolution is never a
+    /// mystery.
+    ///
+    /// # Output
+    /// A short string, or a "no photos" placeholder.
+    fn summary_text(&self) -> String {
+        if self.photos.is_empty() {
+            return "no photos loaded".to_string();
+        }
+        let (width, height) = self.canvas_px();
+        format!(
+            "{} photos · {} · {} PPI · {width}×{height} px · margin {} mm · gap {} mm",
+            self.photos.len(),
+            self.orientation.label(),
+            self.dpi,
+            self.margin_mm,
+            self.gap_mm
+        )
+    }
+
+    /// Right-hand activity log panel.
+    ///
+    /// # What it does
+    /// Shows the shared log buffer with colour-coded severities, a "errors only" filter and a
+    /// clear button. This is where the "why did that fail" detail lives.
+    ///
+    /// # How to use
+    /// Shown when `show_log` is true; opened automatically by [`Self::report_error`].
+    ///
+    /// # Output
+    /// A resizable right panel with a scrollable, auto-scrolled list.
+    fn log_contents(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Activity log").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Clear").clicked() {
+                    self.logs.clear();
+                }
+                let filter = if self.log_errors_only {
+                    "Show all"
+                } else {
+                    "Problems only"
+                };
+                if ui
+                    .small_button(filter)
+                    .on_hover_text("Hide routine messages and keep warnings/errors")
+                    .clicked()
+                {
+                    self.log_errors_only = !self.log_errors_only;
+                }
+            });
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                if self.log_snapshot.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Nothing logged yet.")
+                            .small()
+                            .color(MUTED),
+                    );
+                    return;
+                }
+                for entry in &self.log_snapshot {
+                    // `Level` is ordered most-severe first, so Info+ are filtered by `> Warn`.
+                    if self.log_errors_only && entry.level > log::Level::Warn {
+                        continue;
+                    }
+                    let colour = match entry.level {
+                        log::Level::Error => ERROR_RED,
+                        log::Level::Warn => WARN_YELLOW,
+                        log::Level::Info => OK_GREEN,
+                        log::Level::Debug | log::Level::Trace => MUTED,
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{} {}", entry.stamp, entry.message))
+                                .small()
+                                .color(colour),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+    }
+
+    /// Process clicks, right-clicks and drags for every visible cell.
+    ///
+    /// # What it does
+    /// Allocates one interaction per cell, then routes the results to the click handler, the
+    /// crop-cycle, or the drag state machine. Kept in one place so the three interactions can be
+    /// reasoned about together (and so a drag can always win over a click).
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] only while no background job is running.
+    ///
+    /// # Output
+    /// May change `selection`, `drag`, `layout.crop` or the photo assignment.
+    fn handle_slot_interactions(&mut self, ui: &mut egui::Ui, slot_rects: &[egui::Rect]) {
+        let mut clicked = None;
+        let mut secondary_clicked = None;
+        let mut drag_started = None;
+
+        for (index, slot_rect) in slot_rects.iter().enumerate() {
+            let response = ui.interact(
+                *slot_rect,
+                ui.scope_id().with(("photo-cell", index)),
+                egui::Sense::click_and_drag(),
+            );
+
+            if response.clicked() {
+                clicked = Some(index);
+            }
+            if response.secondary_clicked() {
+                secondary_clicked = Some(index);
+            }
+            if response.drag_started() {
+                drag_started = Some(index);
+            }
+            if response.hovered() && self.drag.is_none() {
+                // Hint that cells are grabbable before the user commits to a click.
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+
+        // Clicks only fire when egui did *not* treat the gesture as a drag, so the order here is
+        // only for readability.
+        if let Some(index) = clicked {
+            self.handle_click(index);
+        }
+        if let Some(index) = secondary_clicked {
+            self.cycle_crop_anchor(index);
+        }
+        if let Some(index) = drag_started {
+            self.begin_drag(index);
+        }
+
+        self.update_drag(ui, slot_rects);
+    }
+
+    /// Paint the page and handle its interactions.
+    ///
+    /// # What it does
+    /// Fits the sheet into the available space, draws the page shadow, delegates the grid painting
+    /// and then the overlays (drag hint, busy card).
+    ///
+    /// # How to use
+    /// The body of the central panel; called once per frame.
+    ///
+    /// # Output
+    /// Painting + interaction side effects.
+    fn canvas_ui(&mut self, ui: &mut egui::Ui) {
+        let available = ui.available_size();
+        let (rect, _background_response) = ui.allocate_exact_size(available, egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+
+        if self.photos.is_empty() || self.layout.is_empty() {
+            self.paint_empty_state(&painter, rect);
+            self.paint_busy_overlay(ui, rect);
+            return;
+        }
+
+        let (canvas_w, canvas_h) = self.canvas_px();
+        // Fit with a fixed 28 px breathing room so the page shadow is never clipped.
+        let padding = 28.0;
+        let scale = ((rect.width() - padding * 2.0) / canvas_w as f32)
+            .min((rect.height() - padding * 2.0) / canvas_h as f32)
+            .max(0.01);
+        let page = egui::Rect::from_center_size(
+            rect.center(),
+            egui::vec2(canvas_w as f32 * scale, canvas_h as f32 * scale),
+        );
+
+        painter.rect_filled(
+            page.translate(egui::vec2(0.0, 3.0)).expand(3.0),
+            3.0,
+            egui::Color32::from_black_alpha(140),
+        );
+        painter.rect_filled(page, 1.0, egui::Color32::WHITE);
+
+        // Cell rectangles in screen space, cached for interaction + painting.
+        let slot_rects: Vec<egui::Rect> = self
+            .layout
+            .slots
+            .iter()
+            .map(|slot| {
+                egui::Rect::from_min_size(
+                    page.min + egui::vec2(slot.x as f32, slot.y as f32) * scale,
+                    egui::vec2(slot.w as f32, slot.h as f32) * scale,
+                )
+            })
+            .collect();
+
+        // Interaction is disabled while a job runs: swapping cells that are being exported would
+        // be confusing even though the export uses a snapshot.
+        if self.job.is_none() {
+            self.handle_slot_interactions(ui, &slot_rects);
+        }
+
+        self.paint_slots(&painter, &slot_rects);
+        self.paint_drag_hint(ui);
+        self.paint_busy_overlay(ui, page);
+    }
+}
+
+impl eframe::App for CollageApp {
+    /// Called every frame: poll the workers, then lay out the three panels.
+    ///
+    /// # What it does
+    /// Order matters in egui — panels added first are outermost — so this is: toolbar (top),
+    /// status bar (bottom), activity log (right), and finally the canvas, which takes the rest.
+    ///
+    /// # How to use
+    /// Implemented for eframe; not called directly.
+    ///
+    /// # Output
+    /// One full frame of UI, plus any side effects of the interactions.
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_jobs(&ctx);
+        self.refresh_log_snapshot();
+
+        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar_contents(ui, &ctx));
+
+        egui::Panel::bottom("status-bar").show(ui, |ui| self.status_contents(ui));
+
+        if self.show_log {
+            egui::Panel::right("activity-log")
+                .resizable(true)
+                .default_size(340.0)
+                .show(ui, |ui| {
+                    ui.set_min_width(300.0);
+                    self.log_contents(ui);
+                });
+        }
+
+        egui::CentralPanel::no_frame()
+            .frame(egui::Frame::NONE.fill(BACKDROP))
+            .show(ui, |ui| self.canvas_ui(ui));
+    }
+}
+
+/// Decode one photo into a preview-sized colour image.
+///
+/// # What it does
+/// Runs on a worker thread: loads the file with EXIF orientation applied, records the true aspect
+/// ratio (from the full-size image, so the grid is right) and downsizes to [`PREVIEW_MAX_EDGE`]
+/// for the texture.
+///
+/// # How to use
+/// ```ignore
+/// match decode_preview(path) { Ok((aspect, image)) => { /* send to the UI */ } Err(reason) => { /* report */ } }
+/// ```
+///
+/// # Output
+/// `(aspect_ratio, ColorImage)` or a user-facing reason string.
+fn decode_preview(path: &Path) -> Result<(f32, egui::ColorImage), String> {
+    let image = render::load_oriented_image(path)?;
+    let (width, height) = image.dimensions();
+    let aspect = width as f32 / height.max(1) as f32;
+    let thumbnail = image
+        .thumbnail(PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE)
+        .to_rgb8();
+    let size = [thumbnail.width() as usize, thumbnail.height() as usize];
+    Ok((aspect, egui::ColorImage::from_rgb(size, thumbnail.as_raw())))
+}
+
+/// Rough memory a page of this size needs as 8-bit RGB, in mebibytes.
+///
+/// # What it does
+/// A4 holds 3 bytes per pixel; the export peaks around twice this because the finished page and
+/// the tiles are alive at the same time. Used to explain why high resolutions are slow.
+///
+/// # How to use
+/// `page_memory_mb(2480, 3508)` ≈ 25 MB, `page_memory_mb(9921, 14032)` ≈ 398 MB.
+///
+/// # Output
+/// Megabytes (`1024²` bytes), for messages only.
+fn page_memory_mb(width: u32, height: u32) -> f64 {
+    (width as f64 * height as f64 * 3.0) / (1024.0 * 1024.0)
+}
+
+/// Normalize a path returned by the native save dialog to a format the writer supports.
+///
+/// # What it does
+/// The save dialog lets the user type anything, but [`render::save_image`] only writes JPEG and
+/// PNG (it picks the encoder from the extension). Keeping, say, `collage.webp` would silently
+/// write JPEG bytes under a misleading name, so anything unrecognised becomes `.jpg` — the same
+/// rule the CLI applies.
+///
+/// # How to use
+/// ```ignore
+/// let path = ensure_image_extension(chosen_path); // collage -> collage.jpg, collage.webp -> collage.jpg
+/// ```
+///
+/// # Output
+/// The original path when it ends in `.jpg`/`.jpeg`/`.png`, otherwise the same path with its
+/// extension replaced by `jpg` (a warning is logged when the name had to change).
+fn ensure_image_extension(path: PathBuf) -> PathBuf {
+    let supported = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png"
+            )
+        })
+        .unwrap_or(false);
+
+    if supported {
+        path
+    } else {
+        let normalized = path.with_extension("jpg");
+        warn!(
+            "{} is not a JPEG or PNG name; exporting as {}",
+            path.display(),
+            normalized.display()
+        );
+        normalized
+    }
+}
