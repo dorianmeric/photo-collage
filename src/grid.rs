@@ -185,6 +185,134 @@ impl PageSize {
     }
 }
 
+/// One edge of the sheet — the four handles that turn a preset page into a free-form one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl PageEdge {
+    /// All four edges, clockwise from the left.
+    pub const ALL: [Self; 4] = [Self::Left, Self::Top, Self::Right, Self::Bottom];
+
+    /// Which direction the edge runs, so callers can pick a cursor and an axis of movement.
+    pub fn axis(self) -> Axis {
+        match self {
+            Self::Left | Self::Right => Axis::Vertical,
+            Self::Top | Self::Bottom => Axis::Horizontal,
+        }
+    }
+
+    /// `true` for `Left`/`Top`, the edges that grow the page when dragged towards zero.
+    pub fn is_leading(self) -> bool {
+        matches!(self, Self::Left | Self::Top)
+    }
+}
+
+/// The sheet a collage is printed on: a standard format, or a size the user dragged to.
+///
+/// # What it does
+/// Wraps [`PageSize`] with the free-form case so the rest of the app asks one type for "how big is
+/// the paper in millimetres" and "how many pixels is that at `dpi`". Dragging a page edge replaces
+/// the preset with a free-form size, which is how a collage ends up with a ratio no preset offers.
+///
+/// # How to use
+/// ```ignore
+/// let page = Page::standard(PageFormat::A4, Orientation::Portrait);
+/// let wider = page.moved_edge(PageEdge::Right, 20.0);
+/// assert!(wider.is_free_form());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Page {
+    /// A named format in one of the two orientations.
+    Standard(PageSize),
+    /// A hand-sized sheet, in millimetres (never the result of a preset).
+    FreeForm { width_mm: f32, height_mm: f32 },
+}
+
+/// Smallest side a free-form page may be dragged to. Below this the grid has no room for cells.
+pub const MIN_PAGE_MM: f32 = 60.0;
+
+/// Largest side a free-form page may be dragged to — about A2, still a sane export at 300 PPI.
+pub const MAX_PAGE_MM: f32 = 594.0;
+
+impl Page {
+    /// A named format turned `orientation`.
+    pub fn standard(format: PageFormat, orientation: Orientation) -> Self {
+        Self::Standard(PageSize::new(format, orientation))
+    }
+
+    /// A free-form sheet, clamped to the draggable range.
+    pub fn free_form(width_mm: f32, height_mm: f32) -> Self {
+        Self::FreeForm {
+            width_mm: width_mm.clamp(MIN_PAGE_MM, MAX_PAGE_MM),
+            height_mm: height_mm.clamp(MIN_PAGE_MM, MAX_PAGE_MM),
+        }
+    }
+
+    /// The sheet in millimetres as `(width, height)`.
+    pub fn mm(self) -> (f32, f32) {
+        match self {
+            Self::Standard(size) => size.mm(),
+            Self::FreeForm {
+                width_mm,
+                height_mm,
+            } => (width_mm, height_mm),
+        }
+    }
+
+    /// The export canvas size in whole pixels at `dpi`.
+    pub fn canvas_px(self, dpi: u32) -> (u32, u32) {
+        match self {
+            Self::Standard(size) => size.canvas_px(dpi),
+            Self::FreeForm {
+                width_mm,
+                height_mm,
+            } => (mm_to_px(width_mm, dpi), mm_to_px(height_mm, dpi)),
+        }
+    }
+
+    /// `true` once a preset has been resized by hand.
+    pub fn is_free_form(self) -> bool {
+        matches!(self, Self::FreeForm { .. })
+    }
+
+    /// "A4 portrait" or "free form 210 × 240 mm" — for logs and the status bar.
+    pub fn label(self) -> String {
+        match self {
+            Self::Standard(size) => size.label(),
+            Self::FreeForm {
+                width_mm,
+                height_mm,
+            } => format!("free form {width_mm:.0} × {height_mm:.0} mm"),
+        }
+    }
+
+    /// Grow or shrink the sheet by dragging `edge` `delta_mm` outwards (negative shrinks).
+    ///
+    /// # What it does
+    /// Turns a preset into a free-form page the first time it is called, then moves only the dragged
+    /// dimension. Each side is clamped to [`MIN_PAGE_MM`]..=[`MAX_PAGE_MM`], so a sheet can never be
+    /// dragged into something the grid cannot fill.
+    ///
+    /// # How to use
+    /// `page.moved_edge(PageEdge::Bottom, 15.0)` makes the page 15 mm taller.
+    ///
+    /// # Output
+    /// A [`Page::FreeForm`] page.
+    pub fn moved_edge(self, edge: PageEdge, delta_mm: f32) -> Self {
+        let (width_mm, height_mm) = self.mm();
+        let grow = |side: f32| (side + delta_mm).clamp(MIN_PAGE_MM, MAX_PAGE_MM);
+        match edge.axis() {
+            Axis::Vertical => Self::free_form(grow(width_mm), height_mm),
+            Axis::Horizontal => Self::free_form(width_mm, grow(height_mm)),
+        }
+    }
+}
+
 /// Lowest print resolution the app accepts: roughly screen quality, tiny files.
 pub const MIN_DPI: u32 = 72;
 
@@ -1162,6 +1290,43 @@ mod tests {
     /// The default page used by most of these tests.
     fn a4() -> PageSize {
         PageSize::new(PageFormat::A4, Orientation::Portrait)
+    }
+
+    /// Dragging a page edge must turn the preset into a free-form sheet that only moved one side.
+    #[test]
+    fn moving_a_page_edge_makes_a_free_form_sheet() {
+        let page = Page::standard(PageFormat::A4, Orientation::Portrait);
+        assert!(!page.is_free_form());
+        assert_eq!(page.mm(), (210.0, 297.0));
+
+        let wider = page.moved_edge(PageEdge::Right, 30.0);
+        assert!(wider.is_free_form());
+        assert_eq!(wider.mm(), (240.0, 297.0));
+
+        // A negative delta shrinks, and the label reports the millimetres the user dragged to.
+        let shorter = wider.moved_edge(PageEdge::Bottom, -40.0);
+        assert_eq!(shorter.mm(), (240.0, 257.0));
+        assert_eq!(shorter.label(), "free form 240 × 257 mm");
+    }
+
+    /// Free-form sides are clamped so the grid can never be dragged out of existence or off the map.
+    #[test]
+    fn free_form_sides_stay_within_the_draggable_range() {
+        let page = Page::standard(PageFormat::Square, Orientation::Portrait);
+        let tiny = page.moved_edge(PageEdge::Left, -10_000.0);
+        assert_eq!(tiny.mm(), (MIN_PAGE_MM, page.mm().1));
+
+        let huge = page.moved_edge(PageEdge::Top, 10_000.0);
+        assert_eq!(huge.mm(), (page.mm().0, MAX_PAGE_MM));
+    }
+
+    /// A free-form page must export at the same physical size no matter the resolution.
+    #[test]
+    fn free_form_pages_scale_with_dpi() {
+        let page = Page::free_form(200.0, 150.0);
+        assert_eq!(page.canvas_px(300), (2362, 1772));
+        let (w72, h72) = page.canvas_px(72);
+        assert_eq!((w72, h72), (567, 425));
     }
 
     /// The partition helper must return one slot per weight, inside the input rectangle.

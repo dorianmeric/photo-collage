@@ -23,10 +23,49 @@ use rayon::prelude::*;
 
 use crate::cli::Config;
 use crate::grid::{
-    self, Axis, Crop, Divider, Layout, MAX_DPI, MIN_DPI, Orientation, PageFormat, PageSize,
+    self, Axis, Crop, Divider, Layout, MAX_DPI, MIN_DPI, Orientation, Page, PageEdge, PageFormat,
 };
 use crate::logging::{self, Entry, LogStore};
 use crate::render::{self, PageBorder};
+
+/// Height of the blue band painted along a page edge while it is hovered or dragged.
+const PAGE_EDGE_BAND: f32 = 4.0;
+
+/// How close (in screen pixels) the cursor has to be to a page edge to grab it.
+const PAGE_EDGE_GRAB: f32 = 7.0;
+
+/// Which page edge, if any, the cursor is close enough to grab.
+///
+/// # What it does
+/// Measures the distance from the pointer to each of the four edges (positive inside the sheet,
+/// negative just outside it) and returns the nearest one that is within [`PAGE_EDGE_GRAB`]. Near a
+/// corner the closer edge wins, which is what makes the handles feel like ordinary window borders.
+///
+/// # How to use
+/// ```ignore
+/// let edge = hovered_page_edge(page_rect, ui.ctx().pointer_latest_pos()?);
+/// ```
+///
+/// # Output
+/// The edge under the cursor, or `None` when the pointer is away from the sheet's outline.
+fn hovered_page_edge(page: egui::Rect, pointer: egui::Pos2) -> Option<PageEdge> {
+    if !page.expand(PAGE_EDGE_GRAB).contains(pointer) {
+        return None;
+    }
+    let mut best: Option<(f32, PageEdge)> = None;
+    for edge in PageEdge::ALL {
+        let distance = match edge {
+            PageEdge::Left => pointer.x - page.left(),
+            PageEdge::Right => page.right() - pointer.x,
+            PageEdge::Top => pointer.y - page.top(),
+            PageEdge::Bottom => page.bottom() - pointer.y,
+        };
+        if distance.abs() <= PAGE_EDGE_GRAB && best.is_none_or(|(closest, _)| distance < closest) {
+            best = Some((distance, edge));
+        }
+    }
+    best.map(|(_, edge)| edge)
+}
 
 /// Page shadow/dark backing behind the sheet.
 const BACKDROP: egui::Color32 = egui::Color32::from_rgb(28, 28, 30);
@@ -86,6 +125,24 @@ struct ResizeState {
     original_ratio: f32,
     /// Ratio currently applied, used for the release message.
     applied_ratio: f32,
+}
+
+/// A page-edge drag in progress: which edge of the sheet is moving, and where it started.
+///
+/// The display scale is frozen for the whole drag (`scale`), so the edge stays glued to the cursor
+/// even though a bigger page would normally be fitted smaller. On release the page re-fits.
+#[derive(Clone, Copy, Debug)]
+struct PageDrag {
+    /// The edge being dragged.
+    edge: PageEdge,
+    /// Screen coordinate of the *opposite* edge at drag start; the anchor the page grows from.
+    anchor: f32,
+    /// The page rectangle at drag start, used to keep the page centred on its other axis.
+    start_rect: egui::Rect,
+    /// Screen pixels per canvas pixel, frozen at drag start.
+    scale: f32,
+    /// The page as it was when the drag started, restored if the drag is aborted.
+    start_page: Page,
 }
 
 /// A framing gesture in progress: zooming with a corner handle, or panning the photo itself.
@@ -438,6 +495,9 @@ pub struct CollageApp {
     layout: Layout,
     /// Sheet format (A4, US Letter, Square, or the 4:3 / 16:9 / 21:9 / 32:9 screen ratios).
     format: PageFormat,
+    /// Sheet size in millimetres once the user has dragged a page edge. `None` means "use the
+    /// preset"; picking a format or orientation in the toolbar clears it again.
+    free_form: Option<(f32, f32)>,
     /// Colour of the page behind the photos (the gutters and margin).
     border: PageBorder,
     /// Portrait or landscape.
@@ -460,6 +520,8 @@ pub struct CollageApp {
     drag: Option<DragState>,
     /// Active drag of a *divider* (border) between two cells, or `None`.
     resize: Option<ResizeState>,
+    /// Active drag of a *page edge* (which turns the page free-form), or `None`.
+    page_drag: Option<PageDrag>,
     /// Active pan/zoom of a photo inside its cell, or `None`.
     crop_drag: Option<CropDrag>,
     /// Export waiting on an overwrite decision, or `None`.
@@ -534,6 +596,7 @@ impl CollageApp {
             layout: Layout::default(),
             orientation: config.orientation,
             format: config.format,
+            free_form: None,
             border: config.border,
             margin_mm: config.margin_mm,
             gap_mm: config.gap_mm,
@@ -543,6 +606,7 @@ impl CollageApp {
             selection: None,
             drag: None,
             resize: None,
+            page_drag: None,
             crop_drag: None,
             export_conflict: None,
             status,
@@ -562,7 +626,7 @@ impl CollageApp {
         }
         info!(
             "ready: {} on a {} page ({} PPI, margin {} mm, gap {} mm)",
-            app.page_size().label(),
+            app.page().label(),
             app.border.label().to_lowercase(),
             app.dpi,
             app.margin_mm,
@@ -579,14 +643,17 @@ impl CollageApp {
         egui::Color32::from_rgb(red, green, blue)
     }
 
-    /// The page currently configured (format + orientation).
-    fn page_size(&self) -> PageSize {
-        PageSize::new(self.format, self.orientation)
+    /// The page currently configured: the preset, or the size the user dragged to.
+    fn page(&self) -> Page {
+        match self.free_form {
+            Some((width_mm, height_mm)) => Page::free_form(width_mm, height_mm),
+            None => Page::standard(self.format, self.orientation),
+        }
     }
 
     /// Export canvas size in pixels for the current page and DPI.
     fn canvas_px(&self) -> (u32, u32) {
-        self.page_size().canvas_px(self.dpi)
+        self.page().canvas_px(self.dpi)
     }
 
     /// Page margin in pixels at the current DPI.
@@ -1342,6 +1409,16 @@ impl CollageApp {
             self.format.slug(),
             self.orientation.slug()
         );
+        // The seed reproduces the grid, not the sheet: a hand-dragged page has no CLI equivalent yet.
+        if let Page::FreeForm {
+            width_mm,
+            height_mm,
+        } = self.page()
+        {
+            info!(
+                "page is a free-form {width_mm:.0}x{height_mm:.0} mm sheet (hand-sized; re-drag a page edge to reproduce it)"
+            );
+        }
         self.status = Status::info(format!(
             "{} photos arranged at {} ppi ({}×{} px). Hover a photo for its ⇄ / zoom / move / rotate buttons.",
             self.photos.len(),
@@ -2397,10 +2474,7 @@ impl CollageApp {
                 .show_ui(ui, |ui| {
                     for format in PageFormat::ALL {
                         // Show the resulting page size so the choice is concrete, not abstract.
-                        let (width, height) = self
-                            .page_size()
-                            .orientation
-                            .arrange(format.portrait_mm());
+                        let (width, height) = self.orientation.arrange(format.portrait_mm());
                         ui.selectable_value(
                             &mut self.format,
                             format,
@@ -2433,6 +2507,37 @@ impl CollageApp {
                 .on_hover_text(
                     "Portrait or landscape. Both apply to every format, so 16:9 landscape is 297×167 mm.",
                 );
+
+            // Free-form sheets have no preset to show in the two boxes above, so say so and offer
+            // the one-click way back.
+            if self.page().is_free_form() {
+                let (width_mm, height_mm) = self.page().mm();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "free form {width_mm:.0}×{height_mm:.0} mm"
+                    ))
+                    .small()
+                    .color(MUTED),
+                )
+                .on_hover_text(
+                    "This page was resized by dragging its edge. Pick Format or Orientation to go back to a preset.",
+                );
+                if ui
+                    .small_button("Use preset")
+                    .on_hover_text("Drop the hand-dragged size and go back to the format above")
+                    .clicked()
+                {
+                    self.free_form = None;
+                    // Re-flow rather than re-roll: the tree and every photo's framing stay, exactly
+                    // as they did when the page was dragged out of shape.
+                    self.layout
+                        .reflow(self.canvas_px(), self.margin_px(), self.gutter_px());
+                    self.status = Status::info(format!(
+                        "Back to {} — the grid re-flowed to fit.",
+                        self.page().label()
+                    ));
+                }
+            }
 
             // Border colour: the page behind the photos. Repainting it needs no re-layout.
             ui.label("Border:");
@@ -2502,10 +2607,13 @@ impl CollageApp {
         });
 
         // Paper changes invalidate the grid, so reroll it once the controls are settled.
-        if paper_changed
-            || self.orientation != previous_orientation
-            || self.format != previous_format
-        {
+        let preset_changed =
+            self.orientation != previous_orientation || self.format != previous_format;
+        if preset_changed {
+            // Picking a preset is how you leave a hand-dragged page behind.
+            self.free_form = None;
+        }
+        if paper_changed || preset_changed {
             if has_photos {
                 debug!(
                     "paper settings changed ({} ppi), regenerating the grid",
@@ -2596,7 +2704,7 @@ impl CollageApp {
         format!(
             "{} photos · {} · {} PPI · {width}×{height} px · margin {} mm · gap {} mm",
             self.photos.len(),
-            self.page_size().label(),
+            self.page().label(),
             self.dpi,
             self.margin_mm,
             self.gap_mm
@@ -3096,6 +3204,215 @@ impl CollageApp {
         (slot_rects, dividers, divider_strips)
     }
 
+    /// Start resizing the sheet by dragging one of its edges.
+    ///
+    /// # What it does
+    /// Remembers the edge, the anchor (the opposite edge, which stays put on screen), the display
+    /// scale and the page as it was, so the drag can be measured against fixed geometry and undone
+    /// with Escape. Cancels any cell selection or in-flight gesture so the two cannot overlap.
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] when a press lands on a page edge.
+    ///
+    /// # Output
+    /// `self.page_drag` becomes `Some`.
+    fn begin_page_drag(&mut self, edge: PageEdge, page: egui::Rect, scale: f32) {
+        self.selection = None;
+        self.drag = None;
+        self.resize = None;
+        self.crop_drag = None;
+        self.page_drag = Some(PageDrag {
+            edge,
+            anchor: match edge {
+                PageEdge::Left => page.right(),
+                PageEdge::Right => page.left(),
+                PageEdge::Top => page.bottom(),
+                PageEdge::Bottom => page.top(),
+            },
+            start_rect: page,
+            scale,
+            start_page: self.page(),
+        });
+        debug!(
+            "page edge drag started on {:?} (page {})",
+            edge,
+            self.page().label()
+        );
+    }
+
+    /// Follow the pointer with the page edge being dragged, and finish on release.
+    ///
+    /// # What it does
+    /// * While the button is held: converts the pointer position into the length of that side in
+    ///   millimetres (using the frozen scale, so the edge tracks the cursor exactly), stores it as a
+    ///   free-form page — which is what makes the sheet stop being a preset — and re-flows the grid
+    ///   into the new printable area.
+    /// * On release: keeps the new size and reports it.
+    /// * On abort (Escape, focus loss): restores the page exactly as it was.
+    ///
+    /// # How to use
+    /// Called every frame from [`Self::canvas_ui`]; a no-op unless a page-edge drag is running.
+    ///
+    /// # Output
+    /// Mutates `self.page_drag`, `self.free_form` and the layout's slots.
+    fn update_page_drag(&mut self, ui: &egui::Ui) {
+        let Some(drag) = self.page_drag else {
+            return;
+        };
+
+        ui.ctx().set_cursor_icon(match drag.edge.axis() {
+            Axis::Vertical => egui::CursorIcon::ResizeHorizontal,
+            Axis::Horizontal => egui::CursorIcon::ResizeVertical,
+        });
+
+        if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+            // Screen pixels per millimetre: the canvas is `dpi / 25.4` px per mm, drawn at `scale`.
+            let px_per_mm = drag.scale * self.dpi as f32 / 25.4;
+            // Distance from the anchor (the opposite edge) to the cursor, measured outwards.
+            let coordinate = match drag.edge.axis() {
+                Axis::Vertical => pointer.x,
+                Axis::Horizontal => pointer.y,
+            };
+            let extent_px = if drag.edge.is_leading() {
+                drag.anchor - coordinate
+            } else {
+                coordinate - drag.anchor
+            };
+            let (width_mm, height_mm) = drag.start_page.mm();
+            let start_side_mm = match drag.edge.axis() {
+                Axis::Vertical => width_mm,
+                Axis::Horizontal => height_mm,
+            };
+            let delta_mm = extent_px / px_per_mm - start_side_mm;
+            let page = drag.start_page.moved_edge(drag.edge, delta_mm);
+            self.free_form = Some(page.mm());
+            self.layout
+                .reflow(self.canvas_px(), self.margin_px(), self.gutter_px());
+        }
+
+        let (released, aborted) = ui.ctx().input(|input| {
+            (
+                input.pointer.button_released(egui::PointerButton::Primary),
+                !input.pointer.primary_down()
+                    || !input.focused
+                    || input.key_pressed(egui::Key::Escape),
+            )
+        });
+
+        if released {
+            let finished = self.page_drag.take().expect("page drag was just read");
+            let (width_mm, height_mm) = self.page().mm();
+            info!(
+                "page edge resized: {:?} -> free form {:.0} x {:.0} mm ({}x{} px at {} ppi)",
+                finished.edge,
+                width_mm,
+                height_mm,
+                self.canvas_px().0,
+                self.canvas_px().1,
+                self.dpi
+            );
+            self.status = Status::success(format!(
+                "Free-form page: {width_mm:.0} × {height_mm:.0} mm — pick Format to go back to a preset."
+            ))
+            .with_hint("Drag any page edge again to change the ratio, or pick a preset format.");
+        } else if aborted {
+            let finished = self.page_drag.take().expect("page drag was just read");
+            self.free_form = match finished.start_page {
+                Page::FreeForm {
+                    width_mm,
+                    height_mm,
+                } => Some((width_mm, height_mm)),
+                Page::Standard(_) => None,
+            };
+            self.layout
+                .reflow(self.canvas_px(), self.margin_px(), self.gutter_px());
+            debug!("page edge drag aborted, page restored");
+            self.status = Status::info("Resize cancelled — the page is back to its old size.");
+        }
+    }
+
+    /// Where to draw the page while a page-edge drag is running.
+    ///
+    /// # What it does
+    /// Anchors the page on the edge opposite the one being dragged and keeps its other axis
+    /// centred where it was, so the dragged edge sits exactly under the cursor instead of the whole
+    /// sheet re-fitting itself every frame.
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] for as long as `self.page_drag` is `Some`.
+    ///
+    /// # Output
+    /// The page rectangle in screen space.
+    fn dragged_page_rect(&self, drag: PageDrag) -> egui::Rect {
+        let (width_px, height_px) = self.canvas_px();
+        let size = egui::vec2(width_px as f32, height_px as f32) * drag.scale;
+        let centre = drag.start_rect.center();
+        match drag.edge {
+            PageEdge::Left => egui::Rect::from_min_max(
+                egui::pos2(drag.anchor - size.x, centre.y - size.y / 2.0),
+                egui::pos2(drag.anchor, centre.y + size.y / 2.0),
+            ),
+            PageEdge::Right => egui::Rect::from_min_max(
+                egui::pos2(drag.anchor, centre.y - size.y / 2.0),
+                egui::pos2(drag.anchor + size.x, centre.y + size.y / 2.0),
+            ),
+            PageEdge::Top => egui::Rect::from_min_max(
+                egui::pos2(centre.x - size.x / 2.0, drag.anchor - size.y),
+                egui::pos2(centre.x + size.x / 2.0, drag.anchor),
+            ),
+            PageEdge::Bottom => egui::Rect::from_min_max(
+                egui::pos2(centre.x - size.x / 2.0, drag.anchor),
+                egui::pos2(centre.x + size.x / 2.0, drag.anchor + size.y),
+            ),
+        }
+    }
+
+    /// Highlight the page edge that a drag would grab.
+    ///
+    /// # What it does
+    /// Paints a thin band just inside the sheet edge — light blue while hovered, deeper blue while
+    /// being dragged — matching how cell borders report themselves, so both kinds of resize read the
+    /// same way.
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] after the photos are painted.
+    ///
+    /// # Output
+    /// Draws at most one band.
+    fn paint_page_edge_fill(
+        &self,
+        painter: &egui::Painter,
+        page: egui::Rect,
+        hovered: Option<PageEdge>,
+    ) {
+        let Some(edge) = self.page_drag.map(|drag| drag.edge).or(hovered) else {
+            return;
+        };
+        let colour = if self.page_drag.is_some() {
+            DIVIDER_DRAG
+        } else {
+            DIVIDER_HOVER
+        };
+        let band = PAGE_EDGE_BAND
+            .min(page.width() / 4.0)
+            .min(page.height() / 4.0);
+        let rect = match edge {
+            PageEdge::Left => {
+                egui::Rect::from_min_max(page.min, egui::pos2(page.left() + band, page.bottom()))
+            }
+            PageEdge::Right => {
+                egui::Rect::from_min_max(egui::pos2(page.right() - band, page.top()), page.max)
+            }
+            PageEdge::Top => {
+                egui::Rect::from_min_max(page.min, egui::pos2(page.right(), page.top() + band))
+            }
+            PageEdge::Bottom => {
+                egui::Rect::from_min_max(egui::pos2(page.left(), page.bottom() - band), page.max)
+            }
+        };
+        painter.rect_filled(rect, 0.0, colour);
+    }
+
     /// Paint the page and handle its interactions.
     ///
     /// # What it does
@@ -3122,13 +3439,41 @@ impl CollageApp {
         let (canvas_w, canvas_h) = self.canvas_px();
         // Fit with a fixed 28 px breathing room so the page shadow is never clipped.
         let padding = 28.0;
-        let scale = ((rect.width() - padding * 2.0) / canvas_w as f32)
+        let mut scale = ((rect.width() - padding * 2.0) / canvas_w as f32)
             .min((rect.height() - padding * 2.0) / canvas_h as f32)
             .max(0.01);
-        let page = egui::Rect::from_center_size(
+        let mut page = egui::Rect::from_center_size(
             rect.center(),
             egui::vec2(canvas_w as f32 * scale, canvas_h as f32 * scale),
         );
+
+        // The sheet's own edges are handles that turn a preset into a free-form page. They are
+        // handled before anything is painted or measured, because moving one changes the page that
+        // everything else is derived from. A running drag freezes the display scale, so the edge
+        // stays glued to the cursor instead of the page re-fitting itself under the pointer.
+        let mut hovered_edge = None;
+        if self.job.is_none() {
+            if self.page_drag.is_some() {
+                self.update_page_drag(ui);
+                if let Some(drag) = self.page_drag {
+                    scale = drag.scale;
+                    page = self.dragged_page_rect(drag);
+                }
+            } else if self.resize.is_none()
+                && let Some(pointer) = ui.ctx().pointer_latest_pos()
+            {
+                hovered_edge = hovered_page_edge(page, pointer);
+                if let Some(edge) = hovered_edge {
+                    ui.ctx().set_cursor_icon(match edge.axis() {
+                        Axis::Vertical => egui::CursorIcon::ResizeHorizontal,
+                        Axis::Horizontal => egui::CursorIcon::ResizeVertical,
+                    });
+                    if ui.ctx().input(|input| input.pointer.primary_pressed()) {
+                        self.begin_page_drag(edge, page, scale);
+                    }
+                }
+            }
+        }
 
         painter.rect_filled(
             page.translate(egui::vec2(0.0, 3.0)).expand(3.0),
@@ -3196,6 +3541,7 @@ impl CollageApp {
 
         self.paint_slots(&painter, &slot_rects);
         self.paint_divider_fill(&painter, &dividers, &divider_strips, hovered_divider);
+        self.paint_page_edge_fill(&painter, page, hovered_edge);
         if let Some(strip) = icon_strip {
             paint_icon_strip(ui, &strip);
         }
@@ -3468,7 +3814,9 @@ fn truncate_left(text: &str, max_chars: usize) -> String {
 /// # Output
 /// The strip's outer rectangle (buttons are inset by `ICON_PAD`).
 fn icon_group_rect(cell: egui::Rect, canvas: egui::Rect) -> egui::Rect {
-    let width = 3.0 * ICON_SIZE + 2.0 * ICON_GAP + 2.0 * ICON_PAD;
+    // Four buttons, three gaps between them, and padding on the outside: the group is sized for
+    // every button so the strip stays centred on the cell instead of trailing off to one side.
+    let width = 4.0 * ICON_SIZE + 3.0 * ICON_GAP + 2.0 * ICON_PAD;
     let height = ICON_SIZE + 2.0 * ICON_PAD;
     let desired = egui::Rect::from_center_size(cell.center(), egui::vec2(width, height));
     // Keep the strip on screen even for tiny cells or cells hugging the page edge.
@@ -3756,6 +4104,7 @@ mod tests {
             incoming: Vec::new(),
             layout,
             format: PageFormat::A4,
+            free_form: None,
             border: PageBorder::White,
             orientation: Orientation::Portrait,
             margin_mm: 4.0,
@@ -3766,6 +4115,7 @@ mod tests {
             selection: Some(2),
             drag: None,
             resize: None,
+            page_drag: None,
             crop_drag: None,
             export_conflict: None,
             status: Status::info("test"),
@@ -4271,6 +4621,54 @@ mod tests {
             0.5,
         );
         assert!((ratio - 0.5).abs() < 1e-5, "ratio = {ratio}");
+    }
+
+    /// Only the thin band along the sheet's outline may be grabbed, and the nearest edge wins.
+    #[test]
+    fn page_edge_hit_testing_prefers_the_nearest_edge() {
+        let page = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 600.0));
+        let at = |x: f32, y: f32| hovered_page_edge(page, egui::pos2(x, y));
+
+        assert_eq!(at(101.0, 300.0), Some(PageEdge::Left));
+        assert_eq!(at(499.0, 300.0), Some(PageEdge::Right));
+        assert_eq!(at(300.0, 51.0), Some(PageEdge::Top));
+        assert_eq!(at(300.0, 649.0), Some(PageEdge::Bottom));
+        // Just outside the sheet still counts, so the handle is as easy to hit as a window border.
+        assert_eq!(at(95.0, 300.0), Some(PageEdge::Left));
+        // The middle of the page — and anything further away — is not a handle.
+        assert_eq!(at(300.0, 300.0), None);
+        assert_eq!(at(60.0, 300.0), None);
+    }
+
+    /// While an edge is dragged the opposite edge must stay put, so the edge tracks the cursor.
+    #[test]
+    fn dragging_a_page_edge_anchors_the_opposite_edge() {
+        let (_ctx, mut app) = test_app(6);
+        app.free_form = Some((300.0, 200.0));
+        let start = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(400.0, 300.0));
+        let drag = |edge| PageDrag {
+            edge,
+            anchor: match edge {
+                PageEdge::Left => start.right(),
+                PageEdge::Right => start.left(),
+                PageEdge::Top => start.bottom(),
+                _ => start.top(),
+            },
+            start_rect: start,
+            scale: 0.5,
+            start_page: Page::free_form(300.0, 200.0),
+        };
+        let (canvas_w, canvas_h) = app.canvas_px();
+
+        let right = app.dragged_page_rect(drag(PageEdge::Right));
+        assert!((right.left() - start.left()).abs() < 0.01);
+        assert!((right.width() - canvas_w as f32 * 0.5).abs() < 0.01);
+        // The other axis stays centred on where it was, so the page never drifts sideways.
+        assert!((right.center().y - start.center().y).abs() < 0.01);
+
+        let top = app.dragged_page_rect(drag(PageEdge::Top));
+        assert!((top.bottom() - start.bottom()).abs() < 0.01);
+        assert!((top.height() - canvas_h as f32 * 0.5).abs() < 0.01);
     }
 
     /// Sweeping a border across the page must never break the tiling or leave the page.

@@ -77,6 +77,13 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
 - **Resize the borders** — hover a border between two photos and it fills in light blue with a resize
   cursor; drag it and the rest of the grid re-flows live (the two sides grow/shrink, everything
   still tiles, no cell can be crushed below 8%), then it locks in on release. Escape cancels.
+- **Drag the page edges into a free-form sheet** — hover the outside of the paper (the margin band),
+  and that edge lights up light blue with a resize cursor. Drag it outward or inward and the whole
+  sheet grows or shrinks: the format switches to **free form** in millimetres (60–594 mm per side,
+  shown next to the Format box with a **Use preset** button), and the grid re-flows into the new
+  shape. That is how you get a ratio no preset offers — a 3:2 spread, an extra-tall poster, a
+  narrow strip for a phone frame — without editing anything. **Use preset** or picking a
+  format/orientation puts the paper back to a preset; the grid keeps its photos and framing.
 - **White or black borders** — the page behind the photos (the gutters and the margin) is a solid
   colour you choose with the **Border** control or `--border`: **White** for print, **Black** for a
   dark editorial look. It is baked into the exported file, not just the preview.
@@ -86,8 +93,9 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
   still asks if you deliberately type over an existing file.
 - **Seven page formats, both orientations** — A4 (210 × 297 mm), US Letter (8.5 × 11 in),
   Square (210 × 210 mm), and the screen/photo ratios 4:3, 16:9, 21:9 and 32:9 (all 297 mm on the
-  long edge), each in portrait or landscape. The toolbar lists the millimetre size next to every
-  format and the resulting pixel size next to the PPI control, so the output is never a guess.
+  long edge), each in portrait or landscape — or drag a page edge for any size in between (see
+  above). The toolbar lists the millimetre size next to every format and the resulting pixel size
+  next to the PPI control, so the output is never a guess.
 - **Choose the export quality** — the PPI control in the toolbar (or `--dpi` on the command line)
   takes any value from 72 to 1200. 300 PPI is the default and gives a true print-quality page;
   150 makes small files, 600–1200 is for large-format printing. Anything above 600 PPI warns
@@ -139,11 +147,16 @@ photo-collage photos/*.jpg
    resize arrow. Drag it to move that border; the photos on both sides and the rest of the grid
    re-flow while you hold the button, and the new geometry is locked in when you release.
    Escape (or losing focus) puts the border back.
+6. **Resize the page itself** — hover the outer edge of the paper (in the margin band): that edge
+   lights up light blue. Drag it and the whole sheet grows or shrinks to a **free-form** size in
+   millimetres, which is how you get a ratio none of the presets offer. The new size appears next to
+   the Format box — **Use preset** returns to the format above without disturbing the grid.
 6. **New Layout** rerolls the grid shape, **Shuffle** keeps the shape but moves the photos, and
    changing **Format** / orientation / Margin / Gap / PPI rerolls the grid.
 7. **Format** picks A4, US Letter, Square, or a 4:3 / 16:9 / 21:9 / 32:9 screen ratio (each entry
    shows its millimetre size) and the combo beside it turns that page **Portrait** or **Landscape**.
-   **Border** switches the page behind the photos between white and black.
+   Picking either one also returns a hand-dragged free-form page to that preset. **Border** switches
+   the page behind the photos between white and black.
 8. **PPI** sets the export resolution: drag it, or click and type any value from 72 to 1200. The
    resulting page size is shown in the status bar (`· 300 PPI · 2480×3508 px`).
 9. **Export…** opens the save dialog so you choose the folder *and* the name, then writes the page
@@ -250,6 +263,11 @@ formats, so they borrow the A4 width or long edge respectively — that keeps mi
 PPI meaningful for every format. A 21:9 or 32:9 page in portrait is a tall narrow strip; landscape
 is the usual way to use those ratios.
 
+Any other size is one drag away: grab the outer edge of the paper in the app and the page becomes a
+**free-form** sheet (60–594 mm per side, any ratio). It returns to a preset with **Use preset**, or by
+picking a Format or Orientation. Free-form pages export at the same PPI as any preset, so the
+millimetres in the toolbar are what comes out of the printer.
+
 ## Presets
 
 | Preset | Pixels |
@@ -292,7 +310,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ## Development
 
 ```bash
-cargo test        # 65 unit tests: geometry, framing, rotation, deletion, borders, export naming, icon strip, drop zone, page formats, saving
+cargo test        # 70 unit tests: geometry, framing, rotation, deletion, borders, page edges, export naming, icon strip, drop zone, page formats, saving
 cargo clippy      # clean
 cargo fmt
 ```
@@ -310,16 +328,20 @@ single `Layout::swap` call.
   refused with a message, so drop again once it finishes.
 - Gestures, in one place: hover a photo and press its **⇄** button to swap, its **magnifier** to zoom,
   its **four-way arrow** to move the photo inside its frame or its **circular arrow** to turn it 90°;
-  drag a border to resize; click to select; Delete to remove. Dragging on a photo body does nothing,
-  by design.
+  drag a border to resize the grid, drag the outer edge of the paper to resize the sheet; click to
+  select; Delete to remove. Dragging on a photo body does nothing, by design.
 - Rotation is per cell and stays with the cell, like zoom and pan: swapping photos keeps each cell's
   framing. It is a GUI-only gesture — `--export` has no rotation flag, so scripted exports use
   upright photos.
+- Free-form page sizes are a GUI gesture too: there is no `--page-size` flag yet, so a scripted
+  export uses one of the seven presets. Drag a page edge, export, and the millimetre size is logged
+  if you want to reproduce the ratio by hand.
 - Exporting always goes through the save dialog in the GUI (folder and name), so nothing is replaced
   unless you type an existing name and confirm the native "replace?" prompt. `--export` on the command
   line replaces without asking, as CLIs normally do.
 - Changing paper settings (format, orientation, margin, gap, PPI) or rerolling the grid discards
-  manual swaps *and* manual border resizes.
+  manual swaps *and* manual border resizes. Resizing the page with a page edge does not: it re-flows
+  the same grid into the new shape.
 - A dragged border can shrink a side to 8% of its split but no further, so a grid can't be
   collapsed into slivers.
 - Resizing overrides the automatic photo/slot aspect matching: cells keep their photo, so a border
