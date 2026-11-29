@@ -99,7 +99,7 @@ fn main() -> ExitCode {
 fn run_headless(config: &Config) -> ExitCode {
     let (canvas_w, canvas_h) = config.canvas_px();
     info!(
-        "headless export: {} photo(s) → {} @ {} PPI ({}×{} px), {} {} with {} mm margin and {} mm gaps",
+        "headless export: {} photo(s) → {} @ {} PPI ({}×{} px), {} {} on a {} border, {} mm margin, {} mm gaps",
         config.photos.len(),
         config
             .output
@@ -111,6 +111,7 @@ fn run_headless(config: &Config) -> ExitCode {
         canvas_h,
         config.format.label(),
         config.orientation.label().to_lowercase(),
+        config.border.slug(),
         config.margin_mm,
         config.gap_mm
     );
@@ -197,11 +198,12 @@ fn run_headless(config: &Config) -> ExitCode {
     // 3. Render in parallel, logging every few cells so a long run looks alive.
     let started = std::time::Instant::now();
     let jobs = render::jobs_for(&layout, &usable_photos);
-    let outcome = render::render_collage(&jobs, (canvas_w, canvas_h), |done, total| {
-        if done == total || done % 4 == 0 {
-            info!("rendered {done}/{total} cells");
-        }
-    });
+    let outcome =
+        render::render_collage(&jobs, (canvas_w, canvas_h), config.border, |done, total| {
+            if done == total || done % 4 == 0 {
+                info!("rendered {done}/{total} cells");
+            }
+        });
     for failure in &outcome.failures {
         warn!("{failure}");
     }

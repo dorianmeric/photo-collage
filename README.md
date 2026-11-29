@@ -49,6 +49,9 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 - **Resize the borders** — hover a border between two photos and it fills in grey with a resize
   cursor; drag it and the rest of the grid re-flows live (the two sides grow/shrink, everything
   still tiles, no cell can be crushed below 8%), then it locks in on release. Escape cancels.
+- **White or black borders** — the page behind the photos (the gutters and the margin) is a solid
+  colour you choose with the **Border** control or `--border`: **White** for print, **Black** for a
+  dark editorial look. It is baked into the exported file, not just the preview.
 - **Never overwrites by accident** — if the export target already exists, a dialog asks **Overwrite**,
   **Use a new name** (which writes `collage_2.jpg`, `collage_3.jpg`, … instead) or **Cancel**.
 - **Four page formats, both orientations** — A4 (210 × 297 mm), US Letter (8.5 × 11 in),
@@ -108,9 +111,10 @@ photo-collage-script photos/*.jpg
 6. **New Layout** rerolls the grid shape, **Shuffle** keeps the shape but moves the photos, and
    changing **Format** / orientation / Margin / Gap / PPI rerolls the grid.
 7. **Format** picks A4, US Letter, 16:9 or Square (each entry shows its millimetre size) and the
-   combo beside it turns that page **Portrait** or **Landscape**.
+   combo beside it turns that page **Portrait** or **Landscape**. **Border** switches the page behind
+   the photos between white and black.
 8. **PPI** sets the export resolution: drag it, or click and type any value from 72 to 1200. The
-   muted label beside it (`2480×3508 px` at the default 300) shows the page size you will get.
+   resulting page size is shown in the status bar (`· 300 PPI · 2480×3508 px`).
 9. **Export** writes to the preset path (from `--output`); if that file is already there you get a dialog
    offering **Overwrite**, **Use a new name** (it shows the suffixed name it will use, e.g.
    `collage_2.jpg`) or **Cancel**. **Save as…** picks a new path (the native dialog asks about
@@ -132,6 +136,7 @@ Options:
       --export                 Render and save immediately instead of opening a window
       --format <FORMAT>        a4 | letter | 16x9 | square          [default: a4]
   -O, --orientation <O>        portrait | landscape            [default: portrait]
+      --border <COLOUR>        white | black                    [default: white]
       --margin-mm <MM>         White page margin in millimetres; must leave a printable area [default: 4]
       --gap-mm <MM>            Gap between photos in millimetres  [default: 4]
       --dpi <DPI>              Print resolution, 72-1200        [default: 300]
@@ -227,7 +232,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ## Development
 
 ```bash
-cargo test        # 58 unit tests: geometry, framing, deletion, overwrite prompts, icon strip, drop zone, page formats, saving
+cargo test        # 60 unit tests: geometry, framing, deletion, borders, overwrite prompts, icon strip, drop zone, page formats, saving
 cargo clippy      # clean
 cargo fmt
 ```

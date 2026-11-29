@@ -10,6 +10,7 @@ use clap::{Parser, ValueEnum};
 
 use crate::grid::{self, MAX_DPI, MIN_DPI, Orientation, PageFormat, PageSize};
 use crate::logging;
+use crate::render::PageBorder;
 
 /// Photos fewer than this look sparse; more than the upper bound makes slivers. Used for the
 /// "that might not look great" warnings only — any non-zero count is technically supported.
@@ -55,6 +56,24 @@ impl From<FormatArg> for PageFormat {
             FormatArg::Letter => Self::UsLetter,
             FormatArg::Wide16x9 => Self::Wide16x9,
             FormatArg::Square => Self::Square,
+        }
+    }
+}
+
+/// Page (border/gutter) colour as a CLI value (`white` / `black`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum BorderArg {
+    /// White page — the classic print look (default).
+    White,
+    /// Black page — photos float on black.
+    Black,
+}
+
+impl From<BorderArg> for PageBorder {
+    fn from(value: BorderArg) -> Self {
+        match value {
+            BorderArg::White => Self::White,
+            BorderArg::Black => Self::Black,
         }
     }
 }
@@ -130,6 +149,10 @@ pub struct Args {
     #[arg(long, value_enum, default_value_t = FormatArg::A4)]
     pub format: FormatArg,
 
+    /// Page and border colour: white or black.
+    #[arg(long, value_enum, default_value_t = BorderArg::White)]
+    pub border: BorderArg,
+
     /// Paper orientation.
     #[arg(short = 'O', long, value_enum, default_value_t = OrientationArg::Portrait)]
     pub orientation: OrientationArg,
@@ -173,6 +196,8 @@ pub struct Config {
     pub headless: bool,
     /// Page format (A4, US Letter, 16:9, Square).
     pub format: PageFormat,
+    /// Border colour of the page (white or black).
+    pub border: PageBorder,
     /// Portrait or landscape.
     pub orientation: Orientation,
     /// Page margin, millimetres.
@@ -295,6 +320,7 @@ impl Config {
             output,
             headless: args.export,
             format: args.format.into(),
+            border: args.border.into(),
             orientation: args.orientation.into(),
             margin_mm: args.margin_mm,
             gap_mm: args.gap_mm,
@@ -594,6 +620,23 @@ mod tests {
     fn low_dpi_is_allowed_and_scales_the_page() {
         let config = Config::try_from_args(&parse(&["app", "--dpi", "150"])).unwrap();
         assert_eq!(config.canvas_px(), (1240, 1754));
+    }
+
+    /// `--border` must be accepted and reach both the preview and the exporter.
+    #[test]
+    fn border_colour_is_selectable() {
+        // White is the default, and both slugs are accepted.
+        let default = Config::try_from_args(&parse(&["app"])).unwrap();
+        assert_eq!(default.border, PageBorder::White);
+        assert_eq!(default.border.rgb(), [255, 255, 255]);
+
+        let black = Config::try_from_args(&parse(&["app", "--border", "black"])).unwrap();
+        assert_eq!(black.border, PageBorder::Black);
+        assert_eq!(black.border.rgb(), [0, 0, 0]);
+        assert_eq!(black.border.slug(), "black");
+
+        assert!(Args::try_parse_from(["app", "--border", "grey"]).is_err());
+        assert_eq!(PageBorder::ALL.len(), 2);
     }
 
     /// Every format must be accepted by clap (including the friendly aliases) and produce the

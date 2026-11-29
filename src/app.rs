@@ -26,7 +26,7 @@ use crate::grid::{
     self, Axis, Crop, Divider, Layout, MAX_DPI, MIN_DPI, Orientation, PageFormat, PageSize,
 };
 use crate::logging::{self, Entry, LogStore};
-use crate::render;
+use crate::render::{self, PageBorder};
 
 /// Page shadow/dark backing behind the sheet.
 const BACKDROP: egui::Color32 = egui::Color32::from_rgb(28, 28, 30);
@@ -433,6 +433,8 @@ pub struct CollageApp {
     layout: Layout,
     /// Sheet format (A4, US Letter, 16:9, Square).
     format: PageFormat,
+    /// Colour of the page behind the photos (the gutters and margin).
+    border: PageBorder,
     /// Portrait or landscape.
     orientation: Orientation,
     /// Page margin in millimetres.
@@ -524,6 +526,7 @@ impl CollageApp {
             layout: Layout::default(),
             orientation: config.orientation,
             format: config.format,
+            border: config.border,
             margin_mm: config.margin_mm,
             gap_mm: config.gap_mm,
             dpi: config.dpi,
@@ -550,8 +553,9 @@ impl CollageApp {
             app.start_load(&cc.egui_ctx, config.photos, false);
         }
         info!(
-            "ready: {} ({} PPI, margin {} mm, gap {} mm)",
+            "ready: {} on a {} page ({} PPI, margin {} mm, gap {} mm)",
             app.page_size().label(),
+            app.border.label().to_lowercase(),
             app.dpi,
             app.margin_mm,
             app.gap_mm
@@ -560,6 +564,12 @@ impl CollageApp {
     }
 
     // ---------------------------------------------------------------- geometry helpers
+
+    /// Preview colour of the page behind the photos.
+    fn border_color(&self) -> egui::Color32 {
+        let [red, green, blue] = self.border.rgb();
+        egui::Color32::from_rgb(red, green, blue)
+    }
 
     /// The page currently configured (format + orientation).
     fn page_size(&self) -> PageSize {
@@ -874,11 +884,13 @@ impl CollageApp {
         let total = jobs.len();
         let canvas = self.canvas_px();
         let dpi = self.dpi;
+        let border = self.border;
         info!(
-            "exporting {total} cells to {} at {dpi} PPI ({}×{} px)",
+            "exporting {total} cells to {} at {dpi} PPI ({}×{} px, {} border)",
             path.display(),
             canvas.0,
-            canvas.1
+            canvas.1,
+            border.slug()
         );
 
         let (tx, rx) = channel();
@@ -890,7 +902,7 @@ impl CollageApp {
                 let started = Instant::now();
                 // The progress closure only borrows `tx`/`worker_ctx`, so they stay usable after
                 // the render call returns.
-                let outcome = render::render_collage(&jobs, canvas, |done, total| {
+                let outcome = render::render_collage(&jobs, canvas, border, |done, total| {
                     let _ = tx.send(ExportMsg::Progress { done, total });
                     worker_ctx.request_repaint();
                 });
@@ -2291,14 +2303,19 @@ impl CollageApp {
 
         ui.add_space(6.0);
         // Paper controls report "changed" through these so the grid can be rebuilt once, after the
-        // closure, instead of in the middle of laying widgets out.
+        // rows, instead of in the middle of laying widgets out.
         let mut paper_changed = false;
         let previous_orientation = self.orientation;
         let previous_format = self.format;
+
+        // Row 1 — photo actions on the left, export/log on the right. Keeping the two groups on
+        // their own row means neither can be squeezed out when the window is narrow.
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!busy, egui::Button::new("Select Photos"))
-                .on_hover_text("Choose 6–12 images (jpg, png, webp, tiff). Replaces the current set.")
+                .on_hover_text(
+                    "Choose 6–12 images (jpg, png, webp, tiff). Replaces the current set.",
+                )
                 .clicked()
             {
                 self.pick_photos(ctx);
@@ -2318,8 +2335,41 @@ impl CollageApp {
                 self.shuffle_photos();
             }
 
-            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!busy && has_photos, egui::Button::new("Export"))
+                    .on_hover_text(match &self.output_path {
+                        Some(path) => format!("Write the page to {}", path.display()),
+                        None => "Choose a file and write the page".to_string(),
+                    })
+                    .clicked()
+                {
+                    self.export_clicked(ctx);
+                }
+                if ui
+                    .add_enabled(!busy && has_photos, egui::Button::new("Save as…"))
+                    .on_hover_text("Pick a different destination for the next export")
+                    .clicked()
+                {
+                    self.pick_output_and_export(ctx);
+                }
+                let toggle = if self.show_log {
+                    "Hide Log"
+                } else {
+                    "Show Log"
+                };
+                if ui
+                    .button(toggle)
+                    .on_hover_text("Everything the app did, with reasons for anything that failed")
+                    .clicked()
+                {
+                    self.show_log = !self.show_log;
+                }
+            });
+        });
 
+        // Row 2 — the page itself: shape, colours, spacing, resolution, seed.
+        ui.horizontal_wrapped(|ui| {
             ui.label("Format:");
             egui::ComboBox::from_id_salt("format-box")
                 .selected_text(self.format.label())
@@ -2364,6 +2414,19 @@ impl CollageApp {
                     "Portrait or landscape. Both apply to every format, so 16:9 landscape is 297×167 mm.",
                 );
 
+            // Border colour: the page behind the photos. Repainting it needs no re-layout.
+            ui.label("Border:");
+            egui::ComboBox::from_id_salt("border-box")
+                .selected_text(self.border.label())
+                .width(84.0)
+                .show_ui(ui, |ui| {
+                    for border in PageBorder::ALL {
+                        ui.selectable_value(&mut self.border, border, border.label());
+                    }
+                })
+                .response
+                .on_hover_text("Colour of the page: shows through the gaps and around the photos");
+
             ui.label("Margin:");
             let margin_changed = ui
                 .add_enabled(
@@ -2373,7 +2436,7 @@ impl CollageApp {
                         .speed(0.5)
                         .suffix(" mm"),
                 )
-                .on_hover_text("White border around the photos")
+                .on_hover_text("Border around the photos")
                 .changed();
             paper_changed |= margin_changed;
 
@@ -2402,24 +2465,12 @@ impl CollageApp {
                 )
                 .on_hover_text(format!(
                     "Export resolution in pixels per inch.\n\
+                     The resulting page size is shown in the status bar.\n\
                      300 is print quality, 150 makes small files, 600–1200 is for large prints.\n\
                      Drag, or click and type a number ({MIN_DPI}–{MAX_DPI})."
                 ))
                 .changed();
             paper_changed |= dpi_changed;
-
-            // Show the consequence of the chosen resolution immediately, before any export.
-            let (page_w, page_h) = self.canvas_px();
-            ui.label(
-                egui::RichText::new(format!("{page_w}×{page_h} px"))
-                    .small()
-                    .color(MUTED),
-            )
-            .on_hover_text(format!(
-                "The exported page: A4 {} at {} ppi.\n\
-                 Higher resolutions need more memory and time per export.",
-                self.orientation.label().to_lowercase(),
-                self.dpi            ));
 
             ui.separator();
             let seed_label = match self.last_seed {
@@ -2428,34 +2479,6 @@ impl CollageApp {
             };
             ui.label(egui::RichText::new(seed_label).small().color(MUTED))
                 .on_hover_text("Layouts are random. Reproduce this one with --seed <number> on the command line.");
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(!busy && has_photos, egui::Button::new("Export"))
-                    .on_hover_text(match &self.output_path {
-                        Some(path) => format!("Write the page to {}", path.display()),
-                        None => "Choose a file and write the page".to_string(),
-                    })
-                    .clicked()
-                {
-                    self.export_clicked(ctx);
-                }
-                if ui
-                    .add_enabled(!busy && has_photos, egui::Button::new("Save as…"))
-                    .on_hover_text("Pick a different destination for the next export")
-                    .clicked()
-                {
-                    self.pick_output_and_export(ctx);
-                }
-                let toggle = if self.show_log { "Hide Log" } else { "Show Log" };
-                if ui
-                    .button(toggle)
-                    .on_hover_text("Everything the app did, with reasons for anything that failed")
-                    .clicked()
-                {
-                    self.show_log = !self.show_log;
-                }
-            });
         });
 
         // Paper changes invalidate the grid, so reroll it once the controls are settled.
@@ -2487,7 +2510,6 @@ impl CollageApp {
         }
         ui.add_space(6.0);
     }
-
     /// Bottom status bar: severity-tagged message, hint and a summary of the current page.
     ///
     /// # What it does
@@ -3067,7 +3089,16 @@ impl CollageApp {
             3.0,
             egui::Color32::from_black_alpha(140),
         );
-        painter.rect_filled(page, 1.0, egui::Color32::WHITE);
+        painter.rect_filled(page, 1.0, self.border_color());
+        // A black page has no visible shadow, so give it a hairline outline instead.
+        if self.border == PageBorder::Black {
+            painter.rect_stroke(
+                page,
+                1.0,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                egui::StrokeKind::Outside,
+            );
+        }
 
         // Report the on-screen page geometry whenever it changes: this is what "my collage is
         // scaled/cropped oddly" investigations need, and it keeps -vvv useful for debugging.
@@ -3679,6 +3710,7 @@ mod tests {
             incoming: Vec::new(),
             layout,
             format: PageFormat::A4,
+            border: PageBorder::White,
             orientation: Orientation::Portrait,
             margin_mm: 4.0,
             gap_mm: 4.0,

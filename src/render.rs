@@ -16,6 +16,53 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::grid::{Crop, Layout, Slot};
 
+/// Colour of the page behind the photos: what shows through the gutters and the margins.
+///
+/// The page is a solid colour rather than transparent, because print shops expect an opaque sheet
+/// and because a black page is the classic "dark edit" look for a collage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageBorder {
+    /// White page (default): the classic print look.
+    #[default]
+    White,
+    /// Black page: photos float on black, like a lightbox or a dark editorial layout.
+    Black,
+}
+
+impl PageBorder {
+    /// Every option, in the order the GUI combo and the CLI help list them.
+    pub const ALL: [Self; 2] = [Self::White, Self::Black];
+
+    /// Human-readable name, used in the combo box, the status bar and the CLI help.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::White => "White",
+            Self::Black => "Black",
+        }
+    }
+
+    /// Lowercase identifier — the `--border` value and what goes into log lines.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::White => "white",
+            Self::Black => "black",
+        }
+    }
+
+    /// The page colour as 8-bit RGB, ready for both the exporter and the preview.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// let page = RgbImage::from_pixel(w, h, Rgb(PageBorder::Black.rgb()));
+    /// ```
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::White => [255, 255, 255],
+            Self::Black => [0, 0, 0],
+        }
+    }
+}
+
 /// One photo/cell pair to render.
 ///
 /// Built with [`jobs_for`] so the renderer doesn't need to know anything about the layout type.
@@ -32,7 +79,8 @@ pub struct TileJob {
 /// Result of a full page render: the composited page plus one message per cell that failed.
 #[derive(Debug)]
 pub struct RenderOutcome {
-    /// White-filled A4 page with every tile that could be rendered composited onto it.
+    /// Page filled with the chosen border colour, with every tile that could be rendered
+    /// composited onto it.
     pub canvas: RgbImage,
     /// Human-readable failures. The page is still usable (with white holes) when this is non-empty.
     pub failures: Vec<String>,
@@ -245,16 +293,17 @@ fn render_tile(job: &TileJob) -> Result<(u32, u32, RgbImage), String> {
     Ok((job.slot.x, job.slot.y, resized.to_rgb8()))
 }
 
-/// Render every tile in parallel and composite them onto a white page.
+/// Render every tile in parallel and composite them onto the page.
 ///
 /// # What it does
 /// Runs [`render_tile`] across all CPU cores while reporting progress, then copies each finished
 /// tile into the canvas at its slot position. Tiles that fail are collected instead of aborting,
-/// so one unreadable photo can't destroy a 12-photo print.
+/// so one unreadable photo can't destroy a 12-photo print. The page starts out as `border` — that
+/// is what shows through the gutters and around the photos.
 ///
 /// # How to use
 /// ```ignore
-/// let outcome = render_collage(&jobs, (2480, 3508), |done, total| {
+/// let outcome = render_collage(&jobs, (2480, 3508), PageBorder::White, |done, total| {
 ///     log::info!("rendered {done}/{total} tiles");
 /// });
 /// if !outcome.failures.is_empty() { log::warn!("{}", outcome.failures.join("; ")); }
@@ -267,6 +316,7 @@ fn render_tile(job: &TileJob) -> Result<(u32, u32, RgbImage), String> {
 pub fn render_collage(
     jobs: &[TileJob],
     canvas: (u32, u32),
+    border: PageBorder,
     progress: impl Fn(usize, usize) + Sync,
 ) -> RenderOutcome {
     let total = jobs.len();
@@ -283,8 +333,8 @@ pub fn render_collage(
         })
         .collect();
 
-    // White page, not transparent: print shops expect an opaque sheet.
-    let mut page = RgbImage::from_pixel(canvas.0.max(1), canvas.1.max(1), Rgb([255, 255, 255]));
+    // Solid page, not transparent: print shops expect an opaque sheet.
+    let mut page = RgbImage::from_pixel(canvas.0.max(1), canvas.1.max(1), Rgb(border.rgb()));
     let mut failures = Vec::new();
     for (index, tile) in tiles.into_iter().enumerate() {
         match tile {
@@ -501,13 +551,50 @@ mod tests {
             tree: None,
         };
         let jobs = jobs_for(&layout, std::slice::from_ref(&source));
-        let outcome = render_collage(&jobs, (300, 300), |_, _| {});
+        let outcome = render_collage(&jobs, (300, 300), PageBorder::White, |_, _| {});
 
         assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
         assert_eq!(outcome.canvas.dimensions(), (300, 300));
         // Inside the slot the composited pixel came from the photo, outside it is still white.
         assert_eq!(outcome.canvas.get_pixel(50, 50), &Rgb([200, 30, 60]));
         assert_eq!(outcome.canvas.get_pixel(290, 290), &Rgb([255, 255, 255]));
+        let _ = std::fs::remove_file(&source);
+    }
+
+    /// The page colour must show through the gutters and margins, not just in the preview.
+    #[test]
+    fn render_collage_paints_the_border_colour() {
+        let dir = std::env::temp_dir().join("pcs-border-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("tile.png");
+        RgbImage::from_pixel(100, 100, Rgb([200, 30, 60]))
+            .save(&source)
+            .unwrap();
+
+        let layout = Layout {
+            slots: vec![Slot {
+                x: 40,
+                y: 40,
+                w: 100,
+                h: 100,
+            }],
+            assignment: vec![0],
+            crop: vec![Crop::centred()],
+            tree: None,
+        };
+        let jobs = jobs_for(&layout, std::slice::from_ref(&source));
+
+        for border in PageBorder::ALL {
+            let outcome = render_collage(&jobs, (200, 200), border, |_, _| {});
+            // Margin corner (outside every tile) holds exactly the chosen border colour...
+            assert_eq!(
+                outcome.canvas.get_pixel(5, 5),
+                &Rgb(border.rgb()),
+                "{border:?}"
+            );
+            // ...while the tile itself is untouched.
+            assert_eq!(outcome.canvas.get_pixel(90, 90), &Rgb([200, 30, 60]));
+        }
         let _ = std::fs::remove_file(&source);
     }
 
