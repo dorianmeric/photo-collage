@@ -7,7 +7,8 @@ The grid is generated with a randomised binary space partition, so the result is
 "editorial" layout instead of an even table of cells: a few photos get the bigger slots, the rest
 fill in around them, and every photo is *cropped* (never squashed) to fit. Export renders at true
 print resolution — A4 at 300 PPI by default. Pick the page shape and turn it either way: **A4**,
-**US Letter**, **16:9** and **Square**, portrait or landscape.
+**US Letter**, **Square**, or the screen/photo ratios **4:3**, **16:9**, **21:9** and **32:9** —
+portrait or landscape.
 
 ```
 +---------------------------+            Hover a photo for its three buttons:
@@ -80,10 +81,10 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
   writes there. The suggested name is never an existing file: it falls back to `collage_2.jpg`,
   `collage_3.jpg`, … so accepting the dialog can't overwrite an earlier collage; the native picker
   still asks if you deliberately type over an existing file.
-- **Four page formats, both orientations** — A4 (210 × 297 mm), US Letter (8.5 × 11 in),
-  16:9 (297 mm long edge) and Square (210 × 210 mm), each in portrait or landscape. The toolbar
-  lists the millimetre size next to every format and the resulting pixel size next to the PPI
-  control, so the output is never a guess.
+- **Seven page formats, both orientations** — A4 (210 × 297 mm), US Letter (8.5 × 11 in),
+  Square (210 × 210 mm), and the screen/photo ratios 4:3, 16:9, 21:9 and 32:9 (all 297 mm on the
+  long edge), each in portrait or landscape. The toolbar lists the millimetre size next to every
+  format and the resulting pixel size next to the PPI control, so the output is never a guess.
 - **Choose the export quality** — the PPI control in the toolbar (or `--dpi` on the command line)
   takes any value from 72 to 1200. 300 PPI is the default and gives a true print-quality page;
   150 makes small files, 600–1200 is for large-format printing. Anything above 600 PPI warns
@@ -137,9 +138,9 @@ photo-collage photos/*.jpg
    Escape (or losing focus) puts the border back.
 6. **New Layout** rerolls the grid shape, **Shuffle** keeps the shape but moves the photos, and
    changing **Format** / orientation / Margin / Gap / PPI rerolls the grid.
-7. **Format** picks A4, US Letter, 16:9 or Square (each entry shows its millimetre size) and the
-   combo beside it turns that page **Portrait** or **Landscape**. **Border** switches the page behind
-   the photos between white and black.
+7. **Format** picks A4, US Letter, Square, or a 4:3 / 16:9 / 21:9 / 32:9 screen ratio (each entry
+   shows its millimetre size) and the combo beside it turns that page **Portrait** or **Landscape**.
+   **Border** switches the page behind the photos between white and black.
 8. **PPI** sets the export resolution: drag it, or click and type any value from 72 to 1200. The
    resulting page size is shown in the status bar (`· 300 PPI · 2480×3508 px`).
 9. **Export…** opens the save dialog so you choose the folder *and* the name, then writes the page
@@ -160,7 +161,7 @@ Arguments:
 Options:
   -o, --output <PATH>          Pre-fills the export dialog (and is the target for --export)
       --export                 Render and save immediately instead of opening a window
-      --format <FORMAT>        a4 | letter | 16x9 | square          [default: a4]
+      --format <FORMAT>        a4 | letter | square | 4x3 | 16x9 | 21x9 | 32x9   [default: a4]
   -O, --orientation <O>        portrait | landscape            [default: portrait]
       --border <COLOUR>        white | black                    [default: white]
       --margin-mm <MM>         White page margin in millimetres; must leave a printable area [default: 4]
@@ -185,6 +186,10 @@ photo-collage -v --export --seed 4212 -o collage.jpg photos/*.jpg
 # Square post, or a 16:9 screen background
 photo-collage --format square photos/*.jpg
 photo-collage --format 16x9 -O landscape --dpi 150 -o wallpaper.jpg photos/*.jpg
+
+# Ultrawide and super-ultrawide monitors
+photo-collage --format 21x9 -O landscape --dpi 150 -o ultrawide.jpg photos/*.jpg
+photo-collage --format 32x9 -O landscape --dpi 150 -o superwide.jpg photos/*.jpg
 
 # Large print: A4 landscape at 600 PPI, lossless
 photo-collage -v --export -O landscape --dpi 600 -o collage.png photos/*.jpg
@@ -231,12 +236,16 @@ windowless binary as a GUI app, PowerShell returns before it finishes; for scrip
 | --- | --- | --- | --- |
 | A4 | 210 × 297 mm | 297 × 210 mm | 2480 × 3508 / 3508 × 2480 |
 | US Letter | 215.9 × 279.4 mm | 279.4 × 215.9 mm | 2550 × 3300 / 3300 × 2550 |
-| 16:9 | 167.1 × 297 mm | 297 × 167.1 mm | 1973 × 3508 / 3508 × 1973 |
 | Square | 210 × 210 mm | (same) | 2480 × 2480 |
+| 4:3 | 222.75 × 297 mm | 297 × 222.75 mm | 2631 × 3508 / 3508 × 2631 |
+| 16:9 | 167.1 × 297 mm | 297 × 167.1 mm | 1973 × 3508 / 3508 × 1973 |
+| 21:9 | 127.3 × 297 mm | 297 × 127.3 mm | 1503 × 3508 / 3508 × 1503 |
+| 32:9 | 83.5 × 297 mm | 297 × 83.5 mm | 987 × 3508 / 3508 × 987 |
 
-A4 and US Letter use their real print dimensions. 16:9 and Square are screen/photo formats, so they
-borrow the A4 long edge and width respectively — that keeps millimetre margins and PPI meaningful
-for every format.
+A4 and US Letter use their real print dimensions. Square and the wide ratios are screen/photo
+formats, so they borrow the A4 width or long edge respectively — that keeps millimetre margins and
+PPI meaningful for every format. A 21:9 or 32:9 page in portrait is a tall narrow strip; landscape
+is the usual way to use those ratios.
 
 ## Presets
 
@@ -252,8 +261,8 @@ shapes live in `src/grid.rs` (`PageFormat::portrait_mm`); adding another format 
 
 Rough cost per export (6-photo page, release build): 150 PPI ≈ 0.5 s / 130 KB, 300 PPI ≈ 1 s /
 370 KB, 600 PPI ≈ 2.5 s / 1.2 MB, 1200 PPI ≈ 10 s / 4 MB (A4 portrait; a square page is ~30%
-smaller, 16:9 portrait ~20% smaller). The page alone is ~25 MB of RAM at 300 PPI and ~400 MB at
-1200 PPI, which is why the GUI warns above 600.
+smaller, 16:9 portrait ~20% smaller, 21:9 ~40% smaller, 32:9 ~60% smaller). The page alone is
+~25 MB of RAM at 300 PPI and ~400 MB at 1200 PPI, which is why the GUI warns above 600.
 
 ## How it works
 

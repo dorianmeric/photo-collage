@@ -22,28 +22,44 @@ use rand::{RngExt, SeedableRng};
 /// Sheet format: which shape of paper the collage is laid out for.
 ///
 /// A4 and US Letter are real print sizes with their true millimetre dimensions, so a margin in
-/// millimetres means the same thing on paper as it does on screen. `Wide16x9` and `Square` are
-/// screen/photo formats, so they get a nominal physical size (the A4 long edge, and the A4 width)
-/// to keep millimetres and PPI consistent across every format.
+/// millimetres means the same thing on paper as it does on screen. `Square` and the wide ratios
+/// (`Wide4x3`, `Wide16x9`, `Wide21x9`, `Wide32x9`) are screen/photo formats, so they get a nominal
+/// physical size (the A4 width, or the A4 long edge) to keep millimetres and PPI consistent across
+/// every format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageFormat {
     A4,
     UsLetter,
-    Wide16x9,
     Square,
+    Wide4x3,
+    Wide16x9,
+    Wide21x9,
+    Wide32x9,
 }
 
 impl PageFormat {
-    /// Every format, in the order the GUI and the help text list them.
-    pub const ALL: [Self; 4] = [Self::A4, Self::UsLetter, Self::Wide16x9, Self::Square];
+    /// Every format, in the order the GUI and the help text list them: the two print sizes first,
+    /// then square, then the screen ratios from least to most panoramic.
+    pub const ALL: [Self; 7] = [
+        Self::A4,
+        Self::UsLetter,
+        Self::Square,
+        Self::Wide4x3,
+        Self::Wide16x9,
+        Self::Wide21x9,
+        Self::Wide32x9,
+    ];
 
     /// Human-readable name, used in the combo box, the status bar and the CLI help.
     pub fn label(self) -> &'static str {
         match self {
             Self::A4 => "A4",
             Self::UsLetter => "US Letter",
-            Self::Wide16x9 => "16:9",
             Self::Square => "Square",
+            Self::Wide4x3 => "4:3",
+            Self::Wide16x9 => "16:9",
+            Self::Wide21x9 => "21:9",
+            Self::Wide32x9 => "32:9",
         }
     }
 
@@ -52,8 +68,11 @@ impl PageFormat {
         match self {
             Self::A4 => "a4",
             Self::UsLetter => "letter",
-            Self::Wide16x9 => "16x9",
             Self::Square => "square",
+            Self::Wide4x3 => "4x3",
+            Self::Wide16x9 => "16x9",
+            Self::Wide21x9 => "21x9",
+            Self::Wide32x9 => "32x9",
         }
     }
 
@@ -70,10 +89,14 @@ impl PageFormat {
             Self::A4 => (210.0, 297.0),
             // 8.5 in × 11 in, in millimetres.
             Self::UsLetter => (215.9, 279.4),
-            // 16:9 with the A4 long edge, so it is 297 mm tall when portrait.
-            Self::Wide16x9 => (297.0 * 9.0 / 16.0, 297.0),
             // A square with the A4 width.
             Self::Square => (210.0, 210.0),
+            // The screen ratios all keep the A4 long edge (297 mm) so millimetres and PPI stay
+            // meaningful; portrait just means the ratio is turned on its side (a tall strip).
+            Self::Wide4x3 => (297.0 * 3.0 / 4.0, 297.0),
+            Self::Wide16x9 => (297.0 * 9.0 / 16.0, 297.0),
+            Self::Wide21x9 => (297.0 * 9.0 / 21.0, 297.0),
+            Self::Wide32x9 => (297.0 * 9.0 / 32.0, 297.0),
         }
     }
 }
@@ -1175,8 +1198,11 @@ mod tests {
         let expected = [
             (PageFormat::A4, (2480, 3508)),
             (PageFormat::UsLetter, (2550, 3300)),
-            (PageFormat::Wide16x9, (1973, 3508)),
             (PageFormat::Square, (2480, 2480)),
+            (PageFormat::Wide4x3, (2631, 3508)),
+            (PageFormat::Wide16x9, (1973, 3508)),
+            (PageFormat::Wide21x9, (1503, 3508)),
+            (PageFormat::Wide32x9, (987, 3508)),
         ];
         for (format, portrait) in expected {
             let portrait_size = PageSize::new(format, Orientation::Portrait);
@@ -1213,9 +1239,12 @@ mod tests {
     /// Labels and slugs must stay in sync, because the CLI and the log lines rely on both.
     #[test]
     fn format_labels_and_slugs_are_stable() {
-        assert_eq!(PageFormat::ALL.len(), 4);
+        assert_eq!(PageFormat::ALL.len(), 7);
         assert_eq!(PageFormat::UsLetter.label(), "US Letter");
         assert_eq!(PageFormat::UsLetter.slug(), "letter");
+        assert_eq!(PageFormat::Wide4x3.label(), "4:3");
+        assert_eq!(PageFormat::Wide21x9.slug(), "21x9");
+        assert_eq!(PageFormat::Wide32x9.label(), "32:9");
         assert_eq!(
             PageSize::new(PageFormat::Wide16x9, Orientation::Landscape).label(),
             "16:9 Landscape"

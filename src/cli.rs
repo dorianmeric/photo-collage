@@ -34,19 +34,26 @@ impl From<OrientationArg> for Orientation {
     }
 }
 
-/// Sheet format as a CLI value (`a4`, `letter`, `16x9`, `square`).
+/// Sheet format as a CLI value (`a4`, `letter`, `square`, `4x3`, `16x9`, `21x9`, `32x9`).
 ///
-/// `us-letter` and `16:9` are accepted as aliases so the obvious spellings work too.
+/// The colon spellings (`us-letter`, `4:3`, `16:9`, `21:9`, `32:9`) are accepted as aliases so the
+/// obvious forms work too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum FormatArg {
     #[value(name = "a4")]
     A4,
     #[value(name = "letter", alias = "us-letter", alias = "usletter")]
     Letter,
-    #[value(name = "16x9", alias = "16:9", alias = "wide")]
-    Wide16x9,
     #[value(name = "square")]
     Square,
+    #[value(name = "4x3", alias = "4:3")]
+    Wide4x3,
+    #[value(name = "16x9", alias = "16:9", alias = "wide")]
+    Wide16x9,
+    #[value(name = "21x9", alias = "21:9")]
+    Wide21x9,
+    #[value(name = "32x9", alias = "32:9")]
+    Wide32x9,
 }
 
 impl From<FormatArg> for PageFormat {
@@ -54,8 +61,11 @@ impl From<FormatArg> for PageFormat {
         match value {
             FormatArg::A4 => Self::A4,
             FormatArg::Letter => Self::UsLetter,
-            FormatArg::Wide16x9 => Self::Wide16x9,
             FormatArg::Square => Self::Square,
+            FormatArg::Wide4x3 => Self::Wide4x3,
+            FormatArg::Wide16x9 => Self::Wide16x9,
+            FormatArg::Wide21x9 => Self::Wide21x9,
+            FormatArg::Wide32x9 => Self::Wide32x9,
         }
     }
 }
@@ -94,13 +104,18 @@ Examples:
   photo-collage --seed 4212 --format square ~/Pictures/rome/*.jpg
   photo-collage --seed 4212 --format 16x9 -O landscape ~/Pictures/rome/*.jpg
 
+  # Panoramic screens: 21:9 and 32:9
+  photo-collage --seed 4212 --format 21x9 -O landscape -o ultrawide.jpg ~/Pictures/rome/*.jpg
+  photo-collage --seed 4212 --format 32x9 -O landscape -o superwide.jpg ~/Pictures/rome/*.jpg
+
   # Same grid, but rendered at high resolution for a large print
   photo-collage -v --export --dpi 600 -o big.png ~/Pictures/rome/*.jpg
 
 Tips:
   * The layout is random; -v prints the seed so you can reproduce it with --seed.
-  * Formats: a4 (210×297 mm), letter (8.5×11 in), 16x9 (297 mm long edge), square (210 mm).
-    -O landscape turns any of them on their side.
+  * Formats: a4 (210×297 mm), letter (8.5×11 in), square (210 mm), and the screen ratios
+    4x3, 16x9, 21x9 and 32x9 (all 297 mm on the long edge). -O landscape turns any of them
+    on their side.
   * Supported formats: jpg, jpeg, png, webp, tif, tiff (RAW files are not supported).
   * Exit codes: 0 success, 1 export/runtime failure, 2 bad command line.";
 
@@ -119,8 +134,8 @@ Tips:
     long_about = "Turn a handful of photos into a print-ready collage.\n\n\
                   Photos are cut into a randomised, deliberately lopsided grid (a quarter of them \
                   get the bigger cells), cropped rather than stretched, and rendered at true print \
-                  resolution onto A4, US Letter, 16:9 or square pages — portrait or landscape, with \
-                  white or black borders.\n\n\
+                  resolution onto A4, US Letter, square or 4:3 / 16:9 / 21:9 / 32:9 pages — portrait \
+                  or landscape, with white or black borders.\n\n\
                   Run without --export to arrange the layout in a window: drop photos or folders onto \
                   it, hover a photo for its swap / zoom / move buttons, drag a border to resize, and \
                   press Delete to drop a photo. Export… asks where to write.",
@@ -206,7 +221,7 @@ pub struct Config {
     pub output: Option<PathBuf>,
     /// `true` when `--export` was passed: render and exit, no window.
     pub headless: bool,
-    /// Page format (A4, US Letter, 16:9, Square).
+    /// Page format (A4, US Letter, Square, or a 4:3 / 16:9 / 21:9 / 32:9 screen ratio).
     pub format: PageFormat,
     /// Border colour of the page (white or black).
     pub border: PageBorder,
@@ -658,8 +673,11 @@ mod tests {
         let expected = [
             ("a4", (2480, 3508)),
             ("letter", (2550, 3300)),
-            ("16x9", (1973, 3508)),
             ("square", (2480, 2480)),
+            ("4x3", (2631, 3508)),
+            ("16x9", (1973, 3508)),
+            ("21x9", (1503, 3508)),
+            ("32x9", (987, 3508)),
         ];
         for (name, portrait) in expected {
             let config = Config::try_from_args(&parse(&["app", "--format", name])).unwrap();
@@ -683,12 +701,20 @@ mod tests {
                 .canvas_px(),
             (2550, 3300)
         );
-        assert_eq!(
-            Config::try_from_args(&parse(&["app", "--format", "16:9"]))
-                .unwrap()
-                .canvas_px(),
-            (1973, 3508)
-        );
+        for (alias, expected) in [
+            ("16:9", (1973, 3508)),
+            ("4:3", (2631, 3508)),
+            ("21:9", (1503, 3508)),
+            ("32:9", (987, 3508)),
+        ] {
+            assert_eq!(
+                Config::try_from_args(&parse(&["app", "--format", alias]))
+                    .unwrap()
+                    .canvas_px(),
+                expected,
+                "--format {alias}"
+            );
+        }
         // An unknown format is a command-line error, not a silent fallback.
         assert!(Args::try_parse_from(["app", "--format", "b5"]).is_err());
     }
@@ -703,6 +729,12 @@ mod tests {
                 .unwrap_err();
         assert!(error.message.contains("16:9"), "{error:?}");
         assert!(error.hints.iter().any(|hint| hint.contains("below")));
+
+        // 32:9 is the narrowest format (83.5 mm wide), so a 42 mm margin leaves nothing.
+        let error =
+            Config::try_from_args(&parse(&["app", "--format", "32x9", "--margin-mm", "42"]))
+                .unwrap_err();
+        assert!(error.message.contains("32:9"), "{error:?}");
     }
 
     /// An existing directory as --output must be reported, not silently retargeted to `dir.jpg`.

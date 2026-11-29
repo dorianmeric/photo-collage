@@ -431,7 +431,7 @@ pub struct CollageApp {
     incoming: Vec<(usize, PhotoItem)>,
     /// Current grid + assignment + crop anchors.
     layout: Layout,
-    /// Sheet format (A4, US Letter, 16:9, Square).
+    /// Sheet format (A4, US Letter, Square, or the 4:3 / 16:9 / 21:9 / 32:9 screen ratios).
     format: PageFormat,
     /// Colour of the page behind the photos (the gutters and margin).
     border: PageBorder,
@@ -2403,7 +2403,7 @@ impl CollageApp {
                 })
                 .response
                 .on_hover_text(
-                    "Page shape: A4 and US Letter are print sizes; 16:9 and Square are screen/photo formats",
+                    "Page shape: A4 and US Letter are print sizes; Square and 4:3 / 16:9 / 21:9 / 32:9 are screen/photo formats",
                 );
 
             egui::ComboBox::from_id_salt("orientation-box")
