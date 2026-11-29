@@ -291,12 +291,12 @@ fn run_gui(config: Config, logs: Arc<LogStore>) -> ExitCode {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 900.0])
             .with_min_inner_size([760.0, 580.0])
-            .with_title("Editorial Collage Builder"),
+            .with_title("PhotoCollage"),
         ..Default::default()
     };
 
     let result = eframe::run_native(
-        "Editorial Collage Builder",
+        "PhotoCollage",
         options,
         Box::new(move |cc| Ok(Box::new(app::CollageApp::new(cc, config, logs)))),
     );
