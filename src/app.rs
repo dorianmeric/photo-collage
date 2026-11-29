@@ -2117,9 +2117,18 @@ impl CollageApp {
     /// *and* the file name, then renders and writes there. The dialog opens in the last used folder
     /// with a name filled in, so accepting it takes one keystroke:
     ///
-    /// * the remembered path (`--output`, or the previous export) when that file is free;
-    /// * its `_2`/`_3` sibling when it already exists, so pressing Enter never clobbers a file;
-    /// * `Collage-<timestamp>.jpg` when nothing is remembered.
+    /// * a name the user chose (`--output`, or a name typed in the dialog) is offered as-is;
+    /// * a name the app generated is re-stamped with the *current* time, so the file records when
+    ///   you exported rather than when you loaded the photos;
+    /// * `_2`/`_3` is appended when the name already exists, so pressing Enter never clobbers a
+    ///   file;
+    /// * `Collage-<timestamp>.jpg` in the working directory when nothing is remembered.
+    ///
+    /// The folder is always remembered, so repeat exports still land where you left off.
+    ///
+    /// The dialog offers three formats: JPEG (print quality, carries the DPI tag), PNG (lossless)
+    /// and AVIF (smallest, for sharing). The extension the user picks decides the encoder; see
+    /// [`render::save_image`].
     ///
     /// The native picker already asks before replacing an existing file, so the in-app overwrite
     /// dialog is not repeated for this path.
@@ -2135,6 +2144,7 @@ impl CollageApp {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "Collage.jpg".to_string());
+        debug!("export dialog pre-filled with {}", suggested.display());
 
         let mut dialog = rfd::FileDialog::new()
             .set_title("Export the collage")
@@ -2161,10 +2171,14 @@ impl CollageApp {
     /// The path to pre-fill in the export dialog.
     ///
     /// # What it does
-    /// Prefers the remembered destination, but never suggests a file that already exists — it uses
-    /// the suffixed sibling instead (the same `_2`, `_3` rule the overwrite dialog offers), so
-    /// accepting the dialog can't silently replace an earlier export. Falls back to a timestamped
-    /// name in the working directory when nothing is remembered.
+    /// Keeps the remembered folder but re-stamps the timestamp on every call, so the default name
+    /// reflects the moment the user pressed **Export…** rather than the moment the photos were
+    /// loaded. A name the user chose (`--output`, or one typed in the dialog) is kept verbatim —
+    /// only the generated `Collage-<timestamp>` names are refreshed. Either way the result never
+    /// points at an existing file: it uses the suffixed sibling instead (the same `_2`, `_3` rule
+    /// the overwrite dialog offers), so accepting the dialog can't silently replace an earlier
+    /// export. Falls back to a timestamped name in the working directory when nothing is
+    /// remembered.
     ///
     /// # How to use
     /// ```ignore
@@ -2174,10 +2188,34 @@ impl CollageApp {
     /// # Output
     /// An absolute-ish path whose parent is used as the dialog's starting folder.
     fn suggested_export_path(&self) -> PathBuf {
+        // Read the clock here, not at load time: the default name should say when the export
+        // happened. Called from `export_clicked`, so this is the button press.
+        let stamp = logging::utc_compact_timestamp();
         match &self.output_path {
-            Some(path) if !path.exists() => path.clone(),
-            Some(path) => unique_sibling(path),
-            None => PathBuf::from(format!("Collage-{}.jpg", logging::utc_compact_timestamp())),
+            Some(previous) => {
+                let name = previous
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                // Only names this app generated are re-stamped; a name the user chose survives.
+                if name.starts_with(GENERATED_NAME_PREFIX) {
+                    let folder = previous.parent().unwrap_or_else(|| Path::new(""));
+                    let extension = previous
+                        .extension()
+                        .map(|extension| extension.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "jpg".to_string());
+                    unique_sibling(
+                        &folder.join(format!("{GENERATED_NAME_PREFIX}{stamp}.{extension}")),
+                    )
+                } else if previous.exists() {
+                    unique_sibling(previous)
+                } else {
+                    previous.clone()
+                }
+            }
+            None => unique_sibling(&PathBuf::from(format!(
+                "{GENERATED_NAME_PREFIX}{stamp}.jpg"
+            ))),
         }
     }
 
@@ -4620,6 +4658,36 @@ mod tests {
         assert_eq!(app.suggested_export_path(), dir.join("collage_2.jpg"));
         std::fs::write(dir.join("collage_2.jpg"), b"x").unwrap();
         assert_eq!(app.suggested_export_path(), dir.join("collage_3.jpg"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name the app generated is re-stamped on every click; a name the user chose is not.
+    #[test]
+    fn suggested_export_path_restamps_generated_names() {
+        let dir = std::env::temp_dir().join("pcs-restamp-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A name this app generated (an old timestamp): the stamp must be refreshed, the folder and
+        // extension kept. Otherwise the dialog would keep proposing the time of the *first* export.
+        let (_ctx, mut app) = test_app(2);
+        app.output_path = Some(dir.join("Collage-20200101-000000.png"));
+        let suggested = app.suggested_export_path();
+        assert_eq!(suggested.parent(), Some(dir.as_path()));
+        let name = suggested.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("Collage-"), "{name}");
+        assert!(name.ends_with(".png"), "{name}");
+        assert_ne!(
+            name, "Collage-20200101-000000.png",
+            "the stale stamp must be replaced"
+        );
+        assert!(!suggested.exists(), "{name} must not exist yet");
+
+        // A name the user chose is offered back unchanged, so a deliberate name survives.
+        let chosen = dir.join("my-wall.jpg");
+        app.output_path = Some(chosen.clone());
+        assert_eq!(app.suggested_export_path(), chosen);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
