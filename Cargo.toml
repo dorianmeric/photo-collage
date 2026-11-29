@@ -2,9 +2,13 @@
 name = "photo-collage"
 version = "0.2.1"
 edition = "2024"
-description = "Build printable photo collages from randomized asymmetric grids"
+description = "Free, open-source photo collage maker: turn 6-12 photos into a print-ready collage, photo grid or mood board"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/dorianmeric/photo-collage"
+homepage = "https://github.com/dorianmeric/photo-collage"
+keywords = ["collage", "photo", "photomontage", "print", "moodboard"]
+categories = ["graphics", "multimedia::images"]
 
 
 [dependencies]

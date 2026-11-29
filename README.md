@@ -1,14 +1,26 @@
 # PhotoCollage
 
-Turn a handful of photos into a print-ready collage — interactively in a window, or straight
-from the command line.
+[![MIT licensed](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Runs on Windows, macOS and Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-3ddc84.svg)](#requirements)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://rustup.rs/)
+[![Latest release](https://img.shields.io/github/v/release/dorianmeric/photo-collage.svg)](https://github.com/dorianmeric/photo-collage/releases)
+
+**A free, open-source collage maker that turns 6–12 photos into a print-ready photo collage, photo
+grid or mood board.** Point it at a folder, drag the layout until it looks right, export a JPEG at
+true print resolution. No account, no subscription, no watermark, no upload — it is one small Rust
+desktop app that runs offline on Windows, macOS and Linux, and the source is MIT licensed.
+
+Also known as: **photomontage, composite, mosaic, assemblage, photo grid, gallery wall, mood board,
+contact sheet, photo spread, scrapbook page, photo dump, Pinterest-style wall** — call it what you
+like, it is the same job: fit a set of photos into one page so the arrangement looks deliberate
+instead of like a table of thumbnails.
 
 The grid is generated with a randomised binary space partition, so the result is an asymmetric
 "editorial" layout instead of an even table of cells: a few photos get the bigger slots, the rest
 fill in around them, and every photo is *cropped* (never squashed) to fit. Export renders at true
 print resolution — A4 at 300 PPI by default. Pick the page shape and turn it either way: **A4**,
 **US Letter**, **Square**, or the screen/photo ratios **4:3**, **16:9**, **21:9** and **32:9** —
-portrait or landscape.
+portrait or landscape — or drag the edge of the paper to any size you like.
 
 ```
 +---------------------------+            Hover a photo for its four buttons:
@@ -22,6 +34,20 @@ portrait or landscape.
 |  +-------------+  +--+    |
 +---------------------------+
 ```
+
+## What can you make with it?
+
+| You searched for… | What to do in PhotoCollage |
+| --- | --- |
+| **photo collage**, **photomontage**, **composite** | The default: drop 6–12 photos, press *New Layout* until the shape pleases you, export. |
+| **mosaic** / **assemblage** of photos | Same grid, but resize borders and drag photos inward to build a dense, tiled look. |
+| **photo grid** for a post or a frame | Square at 2480 × 2480 px, or 4:3 / 16:9 to match your screen or print size. |
+| **gallery wall** layout | One wide page (16:9, 21:9 or a hand-dragged free-form sheet) with mixed portrait and landscape shots. |
+| **mood board** | Black borders, 6 photos, lots of margin — the quiet editorial look. |
+| **contact sheet** of a shoot | 12 photos on A4 landscape at 150–300 PPI, `--seed` fixed so the sheet is reproducible. |
+| **photo spread** / magazine-style double page | 21:9 or a free-form 3:2 page, white borders, 300 PPI. |
+| **scrapbook** page | Square or A4 portrait with a generous margin; rotate any photo 90° with its ↻ button. |
+| **photo dump** / **Pinterest-style wall** | 8–12 photos on a tall page, ready to post as one image instead of a carousel. |
 
 ## Screenshots & demos
 
@@ -108,6 +134,17 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
   an in-app activity log, and leveled stderr output (`-v`, `-vv`).
 - **Fast** — parallel decode with [rayon](https://crates.io/crates/rayon); exports resample
   Lanczos3 from the original files, not from previews.
+
+## Free and open source — what that actually means here
+
+PhotoCollage is MIT licensed, so you can use it at work, bundle it, fork it or ship it in your own
+product. There is no "pro" tier, no photo-count limit, no watermark, no sign-up, no telemetry and no
+network access at all: the binary reads your files, writes your JPEG and exits. That is the whole
+deal — the same build works as a window you click in and as a `--export` one-liner in a script.
+
+Download a prebuilt binary from the [releases](https://github.com/dorianmeric/photo-collage/releases)
+(Windows, macOS and Linux, `.zip`/`.tar.gz`/`.deb`/`.pkg.tar.zst`, SHA-256 checksums included) or
+build it with `cargo build --release` in about a minute.
 
 ## Requirements
 
@@ -350,6 +387,40 @@ single `Layout::swap` call.
   looks cramped, and very large sets produce thin slivers).
 - Export disables the export button (not the window) while it runs. The page is encoded next to
   the destination and renamed into place, so a failed export never truncates an existing file.
+
+## FAQ
+
+**How do I make a photo collage for free?**
+Install PhotoCollage, press *Select Photos*, pick 6–12 images and press *New Layout* until you like
+the arrangement. *Export…* writes a print-ready JPEG. Nothing to sign up for, no watermark, no limit
+on how many collages you make.
+
+**Do I need Photoshop, Canva or an online collage maker?**
+No. This is a local, offline alternative for the narrow job of laying photos out on one page: no
+account, no uploads of personal photos to someone else's server, no subscription.
+
+**What resolution should I export?**
+300 PPI is print quality (A4 becomes 2480 × 3508 px). 150 makes small files for screens and 600–1200
+is for large-format printing; the toolbar shows the resulting pixel size next to the control.
+
+**Can I get exactly the ratio I want?**
+Yes — drag the outer edge of the paper to any size between 60 and 594 mm per side. The format switches
+to *free form* and the grid re-flows into the new shape.
+
+**Does it crop my photos?**
+It crops, never stretches: each cell shows the part of the photo that fits, and you can zoom (up to
+8×), pan and rotate 90° inside the frame before exporting.
+
+**Is my data sent anywhere?**
+No. The app has no networking code at all.
+
+**Can I script it?**
+Yes: `photo-collage --export --output page.jpg --format a4 --dpi 300 --seed 42 photos/*.jpg` renders
+without opening a window, which makes it usable from a Makefile, a cron job or a CI pipeline.
+
+**What if the automatic grid isn't right?**
+Nothing in it is fixed: reroll the layout, swap two photos with the ⇄ button, drag any border, drag
+the page edges, delete a photo and let its neighbour absorb the space.
 
 ## License
 
