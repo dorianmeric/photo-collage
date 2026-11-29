@@ -27,6 +27,11 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x64
+          # Windows x86 (32-bit), for older machines and 32-bit-only Windows installs.
+          # The `platform` value ends up in the file name, so keep "windows" in it.
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+            platform: windows-x86
           # macOS: both slices are built on the Apple Silicon runner, so no Intel
           # runner label (macos-13 etc.) has to stay available.
           - os: macos-latest
@@ -85,21 +90,44 @@ jobs:
           set -euo pipefail
           VERSION="${{ steps.vars.outputs.version }}"
           TARGET="${{ matrix.target }}"
-          NAME="${BIN_NAME}-${VERSION}-${{ matrix.platform }}"
+          PLATFORM="${{ matrix.platform }}"
+          NAME="${BIN_NAME}-${VERSION}-${PLATFORM}"
           mkdir -p out "stage/${NAME}"
 
-          if [ -f "target/${TARGET}/release/${BIN_NAME}.exe" ]; then
-            cp "target/${TARGET}/release/${BIN_NAME}.exe" "stage/${NAME}/"
-          else
-            cp "target/${TARGET}/release/${BIN_NAME}" "stage/${NAME}/"
-          fi
+          # Windows targets carry a .exe suffix; everything else ships a bare binary.
+          case "$TARGET" in
+            *windows*) BIN="${BIN_NAME}.exe" ;;
+            *)         BIN="${BIN_NAME}" ;;
+          esac
+          cp "target/${TARGET}/release/${BIN}" "stage/${NAME}/"
           cp README.md LICENSE "stage/${NAME}/"
 
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            7z a -tzip "out/${NAME}.zip" "./stage/${NAME}" > /dev/null
-          else
-            tar -C stage -czf "out/${NAME}.tar.gz" "${NAME}"
-          fi
+          # Branch on the target, not on RUNNER_OS: a Windows target must always end up as a
+          # .zip with the .exe inside, never as a .tar.gz/.zst. The listing check below fails
+          # the job if that ever stops being true.
+          case "$TARGET" in
+            *windows*)
+              ( cd stage && 7z a -tzip "../out/${NAME}.zip" "${NAME}" > /dev/null )
+              # Prove the archive really is a zip with the .exe inside. The listing is
+              # captured into a variable and matched with bash's own `case`: no pipe (so
+              # `set -o pipefail` cannot trip on SIGPIPE) and no grep (some Git Bash builds
+              # abort on `grep -q`, which is what the Windows runners use).
+              if ! LISTING="$(7z l "out/${NAME}.zip")"; then
+                echo "::error::${NAME}.zip is not a readable zip archive"
+                exit 1
+              fi
+              case "$LISTING" in
+                *"${BIN}"*) ;;
+                *)
+                  echo "::error::${NAME}.zip does not contain ${BIN}"
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              tar -C stage -czf "out/${NAME}.tar.gz" "${NAME}"
+              ;;
+          esac
           ls -l out
 
       # ---------- Linux: .deb for Debian/Ubuntu, .pkg.tar.zst for Arch ----------
@@ -177,8 +205,11 @@ jobs:
           # Run tar from the staging dir but write the archive into the repo-level
           # out/ — a relative "../out" would resolve inside pkg/, where the
           # artifact upload never looks (that is what broke the first release).
+          # "linux" in the name keeps the Arch package from being mistaken for a Windows
+          # build — it is the only .zst in the release and used to be grabbed by people
+          # looking for a 32-bit Windows download.
           ( cd "$ROOT" && tar --owner=0 --group=0 -cf - . ) \
-            | zstd -q -19 -o "out/${BIN_NAME}-${VERSION}-1-x86_64.pkg.tar.zst"
+            | zstd -q -19 -o "out/${BIN_NAME}-${VERSION}-linux-x86_64.pkg.tar.zst"
           ls -l out
 
       - uses: actions/upload-artifact@v4
@@ -227,8 +258,10 @@ jobs:
             uploads — MIT licensed.
 
             **Downloads** — pick the archive for your platform and unpack it; the binary
-            needs no runtime other than your OS's graphics stack. Debian/Ubuntu users can
-            install the `.deb`, Arch users the `.pkg.tar.zst`.
+            needs no runtime other than your OS's graphics stack. Windows users: take
+            `windows-x64.zip` for 64-bit Windows and `windows-x86.zip` for 32-bit Windows —
+            both are plain `.zip` files with `photo-collage.exe` inside. Debian/Ubuntu users
+            can install the `.deb`; Arch users the `-linux-x86_64.pkg.tar.zst`.
 
             ```bash
             # GUI

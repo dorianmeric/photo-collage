@@ -154,8 +154,13 @@ network access at all: the binary reads your files, writes your JPEG and exits. 
 deal — the same build works as a window you click in and as a `--export` one-liner in a script.
 
 Download a prebuilt binary from the [releases](https://github.com/dorianmeric/photo-collage/releases)
-(Windows, macOS and Linux, `.zip`/`.tar.gz`/`.deb`/`.pkg.tar.zst`, SHA-256 checksums included) or
-build it with `cargo build --release` in about a minute.
+(Windows 64-bit and 32-bit, macOS Intel and Apple Silicon, Linux — `.zip`/`.tar.gz`/`.deb`/
+`.pkg.tar.zst`, SHA-256 checksums included) or build it with `cargo build --release` in about a
+minute.
+
+On Windows, `windows-x64.zip` is for 64-bit Windows and `windows-x86.zip` for 32-bit Windows; both
+are ordinary `.zip` files containing `photo-collage.exe`. The only `.zst` in a release is the Arch
+Linux package (`-linux-x86_64.pkg.tar.zst`).
 
 ## Requirements
 
