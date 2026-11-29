@@ -81,6 +81,18 @@ const DROP_GREEN: egui::Color32 = egui::Color32::from_rgb(80, 220, 130);
 const DIVIDER_HOVER: egui::Color32 = egui::Color32::from_rgb(140, 200, 255);
 /// A border that is actively being dragged: a deeper blue, so the hover state stays distinguishable.
 const DIVIDER_DRAG: egui::Color32 = egui::Color32::from_rgb(70, 150, 255);
+/// Extra grab room either side of a border, in screen points.
+///
+/// With a zero gap there is no gutter strip at all, so without this the border would be impossible
+/// to grab (and impossible to see). The band is also what gets painted when the gap is zero.
+const DIVIDER_GRAB_PAD: f32 = 4.0;
+
+/// Prefix of the export names this app invents (`Collage-20260101-120000.jpg`).
+///
+/// A remembered name that starts with this is treated as ours and gets a fresh timestamp on the
+/// next **Export…**; anything else is a name the user chose and is offered back unchanged.
+const GENERATED_NAME_PREFIX: &str = "Collage-";
+
 /// Success text.
 const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(120, 220, 150);
 /// Warning text.
@@ -1870,13 +1882,17 @@ impl CollageApp {
     /// Handle hover and drag-start for the cell borders.
     ///
     /// # What it does
-    /// Each divider gets a small interaction area around its gutter strip (inflated so a 4 mm gap
-    /// stays easy to grab when the page is scaled down). Hovering fills the strip light blue via the
-    /// returned index and shows a resize cursor; starting a drag there begins a resize.
+    /// Each divider gets a small interaction area around its gutter strip, inflated by
+    /// [`DIVIDER_GRAB_PAD`] so a thin gap stays easy to grab when the page is scaled down — and so
+    /// a *zero* gap still has a band to hit, since the strip itself would then have no area.
+    /// Hovering fills the strip light blue via the returned index and shows a resize cursor;
+    /// starting a drag there begins a resize.
     ///
     /// # How to use
-    /// Called from [`Self::canvas_ui`] before the cell interactions, with the dividers and their
-    /// screen-space strips for the current frame.
+    /// Called from [`Self::canvas_ui`] *after* the cell interactions, with the dividers and their
+    /// screen-space strips for the current frame. egui gives overlapping widgets to the last one
+    /// registered, and with a zero gap the cells tile the whole page, so a border registered first
+    /// would never receive a hit.
     ///
     /// # Output
     /// `Some(index)` of the divider under the cursor (for the blue fill), and may set `self.resize`.
@@ -1925,7 +1941,8 @@ impl CollageApp {
     /// # What it does
     /// Paints the gutter strip in blue — light blue while merely hovered, a deeper blue while it is
     /// being dragged — so it is obvious which border will move. The strip is the real gap between
-    /// two cells, so no photo pixels are covered.
+    /// two cells, so no photo pixels are covered. When the gap is zero there is no such strip, so
+    /// the grab band is painted instead: a border you cannot see is a border you cannot find.
     ///
     /// # How to use
     /// Called from [`Self::canvas_ui`] after the photos are painted.
@@ -1955,7 +1972,19 @@ impl CollageApp {
         } else {
             DIVIDER_HOVER
         };
-        painter.rect_filled(*strip, 0.0, colour);
+        // With a zero gap the real gutter has no area, so the hover highlight would be invisible.
+        // Shrink the grab band back to the gutter and paint that when it still has thickness;
+        // otherwise paint the band, which is the only footprint the border has.
+        let gutter = match dividers[index].axis {
+            Axis::Vertical => strip.shrink2(egui::vec2(DIVIDER_GRAB_PAD, 0.0)),
+            Axis::Horizontal => strip.shrink2(egui::vec2(0.0, DIVIDER_GRAB_PAD)),
+        };
+        let fill = if gutter.width() > 0.5 && gutter.height() > 0.5 {
+            gutter
+        } else {
+            *strip
+        };
+        painter.rect_filled(fill, 0.0, colour);
     }
 
     /// Track the dragged cell under the cursor and commit (or cancel) the swap on release.
@@ -3224,8 +3253,9 @@ impl CollageApp {
         let dividers =
             self.layout
                 .dividers((canvas_w, canvas_h), self.margin_px(), self.gutter_px());
-        // Hit areas are inflated a few pixels along the drag axis so a thin gap stays grabbable on a
-        // scaled-down page; the blue fill itself uses the real strip so no photo pixels are hidden.
+        // Hit areas are inflated so a thin gap stays grabbable on a scaled-down page, and so a
+        // zero gap still has a band to hit: `expand2` leaves `2 * DIVIDER_GRAB_PAD` points of width
+        // even when the gutter itself is zero. The blue fill uses the real gutter when it has any.
         let divider_strips: Vec<egui::Rect> = dividers
             .iter()
             .map(|divider| {
@@ -3234,8 +3264,8 @@ impl CollageApp {
                     egui::vec2(divider.strip.w as f32, divider.strip.h as f32) * scale,
                 );
                 match divider.axis {
-                    Axis::Vertical => strip.expand2(egui::vec2(4.0, 0.0)),
-                    Axis::Horizontal => strip.expand2(egui::vec2(0.0, 4.0)),
+                    Axis::Vertical => strip.expand2(egui::vec2(DIVIDER_GRAB_PAD, 0.0)),
+                    Axis::Horizontal => strip.expand2(egui::vec2(0.0, DIVIDER_GRAB_PAD)),
                 }
             })
             .collect();
@@ -3552,8 +3582,6 @@ impl CollageApp {
         let mut hovered_divider = None;
         let mut icon_strip = None;
         if self.job.is_none() {
-            hovered_divider = self.handle_divider_interactions(ui, &dividers, &divider_strips);
-            self.update_resize(ui, page.min, scale);
             self.handle_delete_key(ui.ctx());
             // A live resize, swap-drag or framing gesture owns the pointer; cell clicks and corner
             // handles must not fight it.
@@ -3571,6 +3599,12 @@ impl CollageApp {
                     }
                 }
             }
+            // Borders are registered *after* the cells so their grab band sits on top. egui resolves
+            // overlapping widgets in favour of the last one registered, and with a zero gap the
+            // cells tile the whole page: registered first, the border band would lose every hit and
+            // the border could not be grabbed at all.
+            hovered_divider = self.handle_divider_interactions(ui, &dividers, &divider_strips);
+            self.update_resize(ui, page.min, scale);
         }
 
         // Interactions can change the layout (a photo deleted, a border moved), so re-derive the
