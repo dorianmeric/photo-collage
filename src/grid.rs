@@ -94,6 +94,14 @@ impl Orientation {
         }
     }
 
+    /// Short, lowercase identifier — the `--orientation` value.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Portrait => "portrait",
+            Self::Landscape => "landscape",
+        }
+    }
+
     /// Lay a portrait `(width, height)` pair out on this orientation.
     ///
     /// # How to use
@@ -122,11 +130,6 @@ impl PageSize {
         }
     }
 
-    /// A4 portrait — the default page.
-    pub fn a4_portrait() -> Self {
-        Self::new(PageFormat::A4, Orientation::Portrait)
-    }
-
     /// The sheet in millimetres as `(width, height)`, already turned.
     ///
     /// # How to use
@@ -144,7 +147,7 @@ impl PageSize {
     /// The export canvas size in whole pixels at the given print resolution.
     ///
     /// # How to use
-    /// `PageSize::a4_portrait().canvas_px(300)` yields `(2480, 3508)` — a true 300 PPI A4 page.
+    /// `PageSize::new(PageFormat::A4, Orientation::Portrait).canvas_px(300)` yields `(2480, 3508)` — a true 300 PPI A4 page.
     ///
     /// # Output
     /// `(width_px, height_px)`; never zero (a 1 DPI request still yields a 1-pixel-tall page).
@@ -876,6 +879,10 @@ fn split_at_path<'a>(node: &'a Node, path: &[bool]) -> Option<&'a Split> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The default page used by most of these tests.
+    fn a4() -> PageSize {
+        PageSize::new(PageFormat::A4, Orientation::Portrait)
+    }
 
     /// The partition helper must return one slot per weight, inside the input rectangle.
     #[test]
@@ -893,7 +900,7 @@ mod tests {
     /// Every slot must stay inside the page and never collapse to zero pixels.
     #[test]
     fn slots_stay_inside_the_page_and_are_non_degenerate() {
-        let canvas = PageSize::a4_portrait().canvas_px(300);
+        let canvas = a4().canvas_px(300);
         for count in 1..=16 {
             let aspects = vec![1.0; count];
             let (mut rng, _) = make_rng(Some(count as u64));
@@ -937,23 +944,30 @@ mod tests {
         for (format, portrait) in expected {
             let portrait_size = PageSize::new(format, Orientation::Portrait);
             let landscape_size = PageSize::new(format, Orientation::Landscape);
-            assert_eq!(portrait_size.canvas_px(300), portrait, "{format:?} portrait");
+            assert_eq!(
+                portrait_size.canvas_px(300),
+                portrait,
+                "{format:?} portrait"
+            );
             assert_eq!(
                 landscape_size.canvas_px(300),
                 (portrait.1, portrait.0),
                 "{format:?} landscape"
             );
             // The long edge is the tall one when portrait, and the wide one when landscape.
-            assert_eq!(format.portrait_mm().1, format.portrait_mm().1.max(format.portrait_mm().0));
+            assert_eq!(
+                format.portrait_mm().1,
+                format.portrait_mm().1.max(format.portrait_mm().0)
+            );
         }
     }
 
     /// The page size must scale linearly with the chosen resolution.
     #[test]
     fn canvas_size_scales_with_dpi() {
-        let at_300 = PageSize::a4_portrait().canvas_px(300);
-        let at_600 = PageSize::a4_portrait().canvas_px(600);
-        let at_150 = PageSize::a4_portrait().canvas_px(150);
+        let at_300 = a4().canvas_px(300);
+        let at_600 = a4().canvas_px(600);
+        let at_150 = a4().canvas_px(150);
         assert_eq!(at_300, (2480, 3508));
         assert_eq!(at_600, (4961, 7016));
         assert_eq!(at_150, (1240, 1754));
@@ -980,14 +994,8 @@ mod tests {
         for count in 2..=10 {
             let aspects = vec![1.2_f32; count];
             let (mut rng, _) = make_rng(Some(11));
-            let layout = build_layout(
-                &aspects,
-                PageSize::a4_portrait().canvas_px(300),
-                118,
-                47,
-                &mut rng,
-            );
-            let dividers = layout.dividers(PageSize::a4_portrait().canvas_px(300), 118, 47);
+            let layout = build_layout(&aspects, a4().canvas_px(300), 118, 47, &mut rng);
+            let dividers = layout.dividers(a4().canvas_px(300), 118, 47);
             assert_eq!(dividers.len(), count - 1, "count = {count}");
 
             // Each strip must be a real band: non-empty along its axis and between the two sides.
@@ -1011,7 +1019,7 @@ mod tests {
     /// Dragging a divider must resize the two sides and keep the page perfectly tiled.
     #[test]
     fn reflow_after_drag_keeps_the_page_tiled() {
-        let canvas = PageSize::a4_portrait().canvas_px(300);
+        let canvas = a4().canvas_px(300);
         let aspects = vec![1.0_f32; 6];
         let (mut rng, _) = make_rng(Some(3));
         let mut layout = build_layout(&aspects, canvas, 118, 47, &mut rng);
@@ -1045,7 +1053,7 @@ mod tests {
     /// A drag must never be able to crush one side of a split.
     #[test]
     fn divider_ratio_is_clamped() {
-        let canvas = PageSize::a4_portrait().canvas_px(300);
+        let canvas = a4().canvas_px(300);
         let (mut rng, _) = make_rng(Some(5));
         let mut layout = build_layout(&[1.0_f32; 4], canvas, 118, 47, &mut rng);
         let root = layout.dividers(canvas, 118, 47).remove(0);
@@ -1067,7 +1075,7 @@ mod tests {
     /// Moving a divider must not change which photo sits in which cell.
     #[test]
     fn reflow_preserves_photo_assignment() {
-        let canvas = PageSize::a4_portrait().canvas_px(300);
+        let canvas = a4().canvas_px(300);
         let aspects = [0.7_f32, 1.4, 1.0, 0.8, 1.6];
         let (mut rng, _) = make_rng(Some(21));
         let mut layout = build_layout(&aspects, canvas, 118, 47, &mut rng);
@@ -1085,7 +1093,7 @@ mod tests {
     /// An invalid divider path must be ignored instead of panicking.
     #[test]
     fn unknown_divider_paths_are_ignored() {
-        let canvas = PageSize::a4_portrait().canvas_px(300);
+        let canvas = a4().canvas_px(300);
         let (mut rng, _) = make_rng(Some(2));
         let mut layout = build_layout(&[1.0_f32; 3], canvas, 118, 47, &mut rng);
         let before = layout.slots.clone();

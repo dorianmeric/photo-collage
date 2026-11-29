@@ -54,8 +54,9 @@ fn main() -> ExitCode {
     // given, writing …"), and the GUI needs the buffer it returns.
     let logs = logging::init(args.verbose, args.quiet);
     info!(
-        "photo-collage-script {} ({}, {} PPI)",
+        "photo-collage-script {} ({} {} at {} PPI)",
         env!("CARGO_PKG_VERSION"),
+        args.format.into_page().label(),
         args.orientation.into_orientation().label(),
         args.dpi
     );
@@ -98,7 +99,7 @@ fn main() -> ExitCode {
 fn run_headless(config: &Config) -> ExitCode {
     let (canvas_w, canvas_h) = config.canvas_px();
     info!(
-        "headless export: {} photo(s) → {} @ {} PPI ({}×{} px), margin {} mm, gap {} mm",
+        "headless export: {} photo(s) → {} @ {} PPI ({}×{} px), {} {} with {} mm margin and {} mm gaps",
         config.photos.len(),
         config
             .output
@@ -108,6 +109,8 @@ fn run_headless(config: &Config) -> ExitCode {
         config.dpi,
         canvas_w,
         canvas_h,
+        config.format.label(),
+        config.orientation.label().to_lowercase(),
         config.margin_mm,
         config.gap_mm
     );
@@ -252,12 +255,12 @@ fn run_gui(config: Config, logs: Arc<LogStore>) -> ExitCode {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 900.0])
             .with_min_inner_size([760.0, 580.0])
-            .with_title("A4 Editorial Collage Builder"),
+            .with_title("Editorial Collage Builder"),
         ..Default::default()
     };
 
     let result = eframe::run_native(
-        "A4 Editorial Collage Builder",
+        "Editorial Collage Builder",
         options,
         Box::new(move |cc| Ok(Box::new(app::CollageApp::new(cc, config, logs)))),
     );

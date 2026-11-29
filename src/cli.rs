@@ -68,14 +68,20 @@ Examples:
   # Render straight to a file without opening a window -v prints what happens
   photo-collage-script -v --export -o rome-collage.jpg ~/Pictures/rome/*.jpg
 
-  # Reproduce a layout you liked, on landscape paper with a tighter margin
-  photo-collage-script --seed 4212 -O landscape --margin-mm 6 ~/Pictures/rome/*.jpg
+  # Reproduce a layout you liked, on a different page
+  photo-collage-script --seed 4212 --format letter -O landscape --margin-mm 6 ~/Pictures/rome/*.jpg
+
+  # Square post, or a 16:9 screen background: same engine
+  photo-collage-script --seed 4212 --format square ~/Pictures/rome/*.jpg
+  photo-collage-script --seed 4212 --format 16x9 -O landscape ~/Pictures/rome/*.jpg
 
   # Same grid, but rendered at high resolution for a large print
   photo-collage-script -v --export --dpi 600 -o big.png ~/Pictures/rome/*.jpg
 
 Tips:
   * The layout is random; -v prints the seed so you can reproduce it with --seed.
+  * Formats: a4 (210×297 mm), letter (8.5×11 in), 16x9 (297 mm long edge), square (210 mm).
+    -O landscape turns any of them on their side.
   * Supported formats: jpg, jpeg, png, webp, tif, tiff (RAW files are not supported).
   * Exit codes: 0 success, 1 export/runtime failure, 2 bad command line.";
 
@@ -323,8 +329,7 @@ impl Config {
         }
         // A margin that technically fits can still leave a band so thin that every cell collapses
         // to a few pixels (the splitter clamps cells to 1 px rather than failing).
-        let (page_w_mm, page_h_mm) = self.orientation.page_mm();
-        let printable_mm = page_w_mm.min(page_h_mm) - 2.0 * self.margin_mm;
+        let printable_mm = self.page().short_side_mm() - 2.0 * self.margin_mm;
         if printable_mm < 40.0 {
             warnings.push(format!(
                 "only {printable_mm:.0} mm of printable height left; the collage will look like a thin strip (lower --margin-mm or --gap-mm)"
@@ -335,7 +340,7 @@ impl Config {
         if self.dpi > 600 {
             let megabytes = (width as f64 * height as f64 * 3.0) / (1024.0 * 1024.0);
             warnings.push(format!(
-                "{} dpi means a {width}×{height} px page (~{megabytes:.0} MB in memory, slower export); 300 dpi is print quality for A4",
+                "{} dpi means a {width}×{height} px page (~{megabytes:.0} MB in memory, slower export); 300 dpi is print quality",
                 self.dpi
             ));
         }
@@ -346,6 +351,13 @@ impl Config {
 impl OrientationArg {
     /// Convert to the layout-facing [`Orientation`] (kept as a method so `From` stays idiomatic).
     pub fn into_orientation(self) -> Orientation {
+        self.into()
+    }
+}
+
+impl FormatArg {
+    /// Convert to the layout-facing [`PageFormat`].
+    pub fn into_page(self) -> PageFormat {
         self.into()
     }
 }
@@ -582,6 +594,60 @@ mod tests {
     fn low_dpi_is_allowed_and_scales_the_page() {
         let config = Config::try_from_args(&parse(&["app", "--dpi", "150"])).unwrap();
         assert_eq!(config.canvas_px(), (1240, 1754));
+    }
+
+    /// Every format must be accepted by clap (including the friendly aliases) and produce the
+    /// expected page, in both orientations.
+    #[test]
+    fn formats_and_orientations_produce_the_expected_page() {
+        let expected = [
+            ("a4", (2480, 3508)),
+            ("letter", (2550, 3300)),
+            ("16x9", (1973, 3508)),
+            ("square", (2480, 2480)),
+        ];
+        for (name, portrait) in expected {
+            let config = Config::try_from_args(&parse(&["app", "--format", name])).unwrap();
+            assert_eq!(config.canvas_px(), portrait, "--format {name}");
+            assert_eq!(config.orientation, Orientation::Portrait);
+
+            let landscape =
+                Config::try_from_args(&parse(&["app", "--format", name, "-O", "landscape"]))
+                    .unwrap();
+            assert_eq!(
+                landscape.canvas_px(),
+                (portrait.1, portrait.0),
+                "{name} landscape"
+            );
+        }
+
+        // The obvious alternative spellings work too, so nobody has to read the help twice.
+        assert_eq!(
+            Config::try_from_args(&parse(&["app", "--format", "us-letter"]))
+                .unwrap()
+                .canvas_px(),
+            (2550, 3300)
+        );
+        assert_eq!(
+            Config::try_from_args(&parse(&["app", "--format", "16:9"]))
+                .unwrap()
+                .canvas_px(),
+            (1973, 3508)
+        );
+        // An unknown format is a command-line error, not a silent fallback.
+        assert!(Args::try_parse_from(["app", "--format", "b5"]).is_err());
+    }
+
+    /// The margin limit has to follow the format: a 16:9 page is much narrower than A4.
+    #[test]
+    fn margin_limit_follows_the_format() {
+        // 90 mm margins fit A4 (210 mm wide) but not a 167 mm wide 16:9 page.
+        assert!(Config::try_from_args(&parse(&["app", "--margin-mm", "90"])).is_ok());
+        let error =
+            Config::try_from_args(&parse(&["app", "--format", "16x9", "--margin-mm", "90"]))
+                .unwrap_err();
+        assert!(error.message.contains("16:9"), "{error:?}");
+        assert!(error.hints.iter().any(|hint| hint.contains("below")));
     }
 
     /// An existing directory as --output must be reported, not silently retargeted to `dir.jpg`.

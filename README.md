@@ -1,12 +1,13 @@
 # photo-collage-script
 
-Turn a handful of photos into a print-ready A4 collage — interactively in a window, or straight
+Turn a handful of photos into a print-ready collage — interactively in a window, or straight
 from the command line.
 
 The grid is generated with a randomised binary space partition, so the result is an asymmetric
 "editorial" layout instead of an even table of cells: a few photos get the bigger slots, the rest
 fill in around them, and every photo is *cropped* (never squashed) to fit. Export renders at true
-print resolution — A4 at 300 PPI by default.
+print resolution — A4 at 300 PPI by default. Pick the page shape and turn it either way: **A4**,
+**US Letter**, **16:9** and **Square**, portrait or landscape.
 
 ```
 +---------------------------+            Drag one photo onto another to swap them.
@@ -35,11 +36,14 @@ print resolution — A4 at 300 PPI by default.
 - **Resize the borders** — hover a border between two photos and it fills in grey with a resize
   cursor; drag it and the rest of the grid re-flows live (the two sides grow/shrink, everything
   still tiles, no cell can be crushed below 8%), then it locks in on release. Escape cancels.
+- **Four page formats, both orientations** — A4 (210 × 297 mm), US Letter (8.5 × 11 in),
+  16:9 (297 mm long edge) and Square (210 × 210 mm), each in portrait or landscape. The toolbar
+  lists the millimetre size next to every format and the resulting pixel size next to the PPI
+  control, so the output is never a guess.
 - **Choose the export quality** — the PPI control in the toolbar (or `--dpi` on the command line)
-  takes any value from 72 to 1200. 300 PPI is the default and gives a true print-quality A4;
-  150 makes small files, 600–1200 is for large-format printing. The pixel size of the page is
-  shown right next to the control, and anything above 600 PPI warns about the memory and time
-  before you export.
+  takes any value from 72 to 1200. 300 PPI is the default and gives a true print-quality page;
+  150 makes small files, 600–1200 is for large-format printing. Anything above 600 PPI warns
+  about the memory and time before you export.
 - **EXIF orientation respected** — phone photos are rotated upright before cropping.
 - **Scriptable** — `--export` renders and exits without opening a window; same pipeline, same
   pixels, non-zero exit code on failure. Both modes read the EXIF orientation, so a portrait phone
@@ -83,10 +87,12 @@ photo-collage-script photos/*.jpg
    re-flow while you hold the button, and the new geometry is locked in when you release.
    Escape (or losing focus) puts the border back.
 6. **New Layout** rerolls the grid shape, **Shuffle** keeps the shape but moves the photos, and
-   changing A4 orientation / Margin / Gap / PPI rerolls the grid.
-7. **PPI** sets the export resolution: drag it, or click and type any value from 72 to 1200. The
+   changing **Format** / orientation / Margin / Gap / PPI rerolls the grid.
+7. **Format** picks A4, US Letter, 16:9 or Square (each entry shows its millimetre size) and the
+   combo beside it turns that page **Portrait** or **Landscape**.
+8. **PPI** sets the export resolution: drag it, or click and type any value from 72 to 1200. The
    muted label beside it (`2480×3508 px` at the default 300) shows the page size you will get.
-8. **Export A4** writes to the preset path (from `--output`); **Save as…** picks a new one.
+9. **Export** writes to the preset path (from `--output`); **Save as…** picks a new one.
    **Show Log** reveals the activity log with the reason for anything that failed.
 
 The toolbar also shows the seed of the layout on screen, so a grid you like can be reproduced with
@@ -102,6 +108,7 @@ Arguments:
 Options:
   -o, --output <PATH>          Where to write the collage; skips the save dialog
       --export                 Render and save immediately instead of opening a window
+      --format <FORMAT>        a4 | letter | 16x9 | square          [default: a4]
   -O, --orientation <O>        portrait | landscape            [default: portrait]
       --margin-mm <MM>         White page margin in millimetres; must leave a printable area [default: 10]
       --gap-mm <MM>            Gap between photos in millimetres  [default: 4]
@@ -121,6 +128,10 @@ photo-collage-script -O landscape --margin-mm 6 photos/*.jpg
 # Headless render, verbose, reproducible grid
 photo-collage-script -v --export --seed 4212 -o collage.jpg photos/*.jpg
 
+# Square post, or a 16:9 screen background
+photo-collage-script --format square photos/*.jpg
+photo-collage-script --format 16x9 -O landscape --dpi 150 -o wallpaper.jpg photos/*.jpg
+
 # Large print: A4 landscape at 600 PPI, lossless
 photo-collage-script -v --export -O landscape --dpi 600 -o collage.png photos/*.jpg
 ```
@@ -139,6 +150,19 @@ Exit codes: `0` success, `1` render/save failure, `2` bad command line.
 Typical failures are explained rather than just reported, e.g. an unreadable file yields
 `skipping <file>: cannot decode pixels (…)` and the hint that RAW files are not supported.
 
+## Page formats
+
+| Format | Portrait | Landscape | Pixels @ 300 PPI (portrait / landscape) |
+| --- | --- | --- | --- |
+| A4 | 210 × 297 mm | 297 × 210 mm | 2480 × 3508 / 3508 × 2480 |
+| US Letter | 215.9 × 279.4 mm | 279.4 × 215.9 mm | 2550 × 3300 / 3300 × 2550 |
+| 16:9 | 167.1 × 297 mm | 297 × 167.1 mm | 1973 × 3508 / 3508 × 1973 |
+| Square | 210 × 210 mm | (same) | 2480 × 2480 |
+
+A4 and US Letter use their real print dimensions. 16:9 and Square are screen/photo formats, so they
+borrow the A4 long edge and width respectively — that keeps millimetre margins and PPI meaningful
+for every format.
+
 ## Presets
 
 | Preset | Pixels |
@@ -148,13 +172,13 @@ Typical failures are explained rather than just reported, e.g. an unreadable fil
 | A4 portrait @ 600 PPI | 4961 × 7016 |
 | A4 portrait @ 1200 PPI | 9921 × 14031 |
 
-Any value in `72..=1200` works, not just these — landscape swaps the axes. Page size lives in
-`src/grid.rs` (`Orientation::A4_PORTRAIT_MM` / `A4_LANDSCAPE_MM`); other paper sizes are a local
-change.
+Any value in `72..=1200` works, not just these, and any format can be turned to landscape. Page
+shapes live in `src/grid.rs` (`PageFormat::portrait_mm`); adding another format is a local change.
 
-Rough cost per export (6-photo A4, release build): 150 PPI ≈ 0.5 s / 130 KB, 300 PPI ≈ 1 s /
-370 KB, 600 PPI ≈ 2.5 s / 1.2 MB, 1200 PPI ≈ 10 s / 4 MB. The page alone is ~25 MB of RAM at
-300 PPI and ~400 MB at 1200 PPI, which is why the GUI warns above 600.
+Rough cost per export (6-photo page, release build): 150 PPI ≈ 0.5 s / 130 KB, 300 PPI ≈ 1 s /
+370 KB, 600 PPI ≈ 2.5 s / 1.2 MB, 1200 PPI ≈ 10 s / 4 MB (A4 portrait; a square page is ~30%
+smaller, 16:9 portrait ~20% smaller). The page alone is ~25 MB of RAM at 300 PPI and ~400 MB at
+1200 PPI, which is why the GUI warns above 600.
 
 ## How it works
 
@@ -181,7 +205,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ## Development
 
 ```bash
-cargo test        # 33 unit tests: geometry, divider dragging, cropping, CLI validation, logging, compositing, saving
+cargo test        # 37 unit tests: geometry, page formats, divider dragging, cropping, CLI validation, logging, saving
 cargo clippy      # clean
 cargo fmt
 ```
@@ -193,8 +217,8 @@ single `Layout::swap` call.
 ## Notes and limitations
 
 - Cropping is centre-anchored (or one of five fixed anchors); there is no per-photo zoom.
-- Changing paper settings (orientation, margin, gap, PPI) or rerolling the grid discards manual
-  swaps *and* manual border resizes.
+- Changing paper settings (format, orientation, margin, gap, PPI) or rerolling the grid discards
+  manual swaps *and* manual border resizes.
 - A dragged border can shrink a side to 8% of its split but no further, so a grid can't be
   collapsed into slivers.
 - Resizing overrides the automatic photo/slot aspect matching: cells keep their photo, so a border

@@ -23,7 +23,9 @@ use log::{debug, error, info, trace, warn};
 use rayon::prelude::*;
 
 use crate::cli::Config;
-use crate::grid::{self, Axis, Divider, Layout, MAX_DPI, MIN_DPI, Orientation};
+use crate::grid::{
+    self, Axis, Divider, Layout, MAX_DPI, MIN_DPI, Orientation, PageFormat, PageSize,
+};
 use crate::logging::{self, Entry, LogStore};
 use crate::render::{self, CROP_ANCHOR_NAMES, CROP_ANCHORS};
 
@@ -245,7 +247,9 @@ pub struct CollageApp {
     incoming: Vec<(usize, PhotoItem)>,
     /// Current grid + assignment + crop anchors.
     layout: Layout,
-    /// Paper orientation.
+    /// Sheet format (A4, US Letter, 16:9, Square).
+    format: PageFormat,
+    /// Portrait or landscape.
     orientation: Orientation,
     /// Page margin in millimetres.
     margin_mm: f32,
@@ -331,6 +335,7 @@ impl CollageApp {
             incoming: Vec::new(),
             layout: Layout::default(),
             orientation: config.orientation,
+            format: config.format,
             margin_mm: config.margin_mm,
             gap_mm: config.gap_mm,
             dpi: config.dpi,
@@ -356,7 +361,7 @@ impl CollageApp {
         }
         info!(
             "ready: {} ({} PPI, margin {} mm, gap {} mm)",
-            app.orientation.label(),
+            app.page_size().label(),
             app.dpi,
             app.margin_mm,
             app.gap_mm
@@ -366,9 +371,14 @@ impl CollageApp {
 
     // ---------------------------------------------------------------- geometry helpers
 
-    /// Export canvas size in pixels for the current orientation and DPI.
+    /// The page currently configured (format + orientation).
+    fn page_size(&self) -> PageSize {
+        PageSize::new(self.format, self.orientation)
+    }
+
+    /// Export canvas size in pixels for the current page and DPI.
     fn canvas_px(&self) -> (u32, u32) {
-        self.orientation.canvas_px(self.dpi)
+        self.page_size().canvas_px(self.dpi)
     }
 
     /// Page margin in pixels at the current DPI.
@@ -901,11 +911,13 @@ impl CollageApp {
         // A resize is meaningless once the tree has been replaced.
         self.resize = None;
         info!(
-            "new layout: {} cells, {}×{} px at {} ppi, seed {used_seed} (reproduce with --seed {used_seed})",
+            "new layout: {} cells, {}×{} px at {} ppi, seed {used_seed} (reproduce with --format {} -O {} --seed {used_seed})",
             self.layout.len(),
             canvas_w,
             canvas_h,
-            self.dpi
+            self.dpi,
+            self.format.slug(),
+            self.orientation.slug()
         );
         self.status = Status::info(format!(
             "{} photos arranged at {} ppi ({}×{} px). Drag one onto another to swap; right-click to change the crop.",
@@ -1647,6 +1659,7 @@ impl CollageApp {
         // closure, instead of in the middle of laying widgets out.
         let mut paper_changed = false;
         let previous_orientation = self.orientation;
+        let previous_format = self.format;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!busy, egui::Button::new("Select Photos"))
@@ -1672,9 +1685,37 @@ impl CollageApp {
 
             ui.separator();
 
-            ui.label("A4:");
+            ui.label("Format:");
+            egui::ComboBox::from_id_salt("format-box")
+                .selected_text(self.format.label())
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for format in PageFormat::ALL {
+                        // Show the resulting page size so the choice is concrete, not abstract.
+                        let (width, height) = self
+                            .page_size()
+                            .orientation
+                            .arrange(format.portrait_mm());
+                        ui.selectable_value(
+                            &mut self.format,
+                            format,
+                            format!(
+                                "{}  ({:.0}×{:.0} mm)",
+                                format.label(),
+                                width.round(),
+                                height.round()
+                            ),
+                        );
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "Page shape: A4 and US Letter are print sizes; 16:9 and Square are screen/photo formats",
+                );
+
             egui::ComboBox::from_id_salt("orientation-box")
                 .selected_text(self.orientation.label())
+                .width(96.0)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.orientation, Orientation::Portrait, "Portrait");
                     ui.selectable_value(
@@ -1682,7 +1723,11 @@ impl CollageApp {
                         Orientation::Landscape,
                         "Landscape",
                     );
-                });
+                })
+                .response
+                .on_hover_text(
+                    "Portrait or landscape. Both apply to every format, so 16:9 landscape is 297×167 mm.",
+                );
 
             ui.label("Margin:");
             let margin_changed = ui
@@ -1739,8 +1784,7 @@ impl CollageApp {
                 "The exported page: A4 {} at {} ppi.\n\
                  Higher resolutions need more memory and time per export.",
                 self.orientation.label().to_lowercase(),
-                self.dpi
-            ));
+                self.dpi            ));
 
             ui.separator();
             let seed_label = match self.last_seed {
@@ -1752,7 +1796,7 @@ impl CollageApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(!busy && has_photos, egui::Button::new("Export A4"))
+                    .add_enabled(!busy && has_photos, egui::Button::new("Export"))
                     .on_hover_text(match &self.output_path {
                         Some(path) => format!("Write the page to {}", path.display()),
                         None => "Choose a file and write the page".to_string(),
@@ -1780,7 +1824,10 @@ impl CollageApp {
         });
 
         // Paper changes invalidate the grid, so reroll it once the controls are settled.
-        if paper_changed || self.orientation != previous_orientation {
+        if paper_changed
+            || self.orientation != previous_orientation
+            || self.format != previous_format
+        {
             if has_photos {
                 debug!(
                     "paper settings changed ({} ppi), regenerating the grid",
@@ -1866,7 +1913,7 @@ impl CollageApp {
         format!(
             "{} photos · {} · {} PPI · {width}×{height} px · margin {} mm · gap {} mm",
             self.photos.len(),
-            self.orientation.label(),
+            self.page_size().label(),
             self.dpi,
             self.margin_mm,
             self.gap_mm
@@ -2311,7 +2358,7 @@ mod tests {
     /// Sweeping a border across the page must never break the tiling or leave the page.
     #[test]
     fn dragging_a_border_keeps_the_page_tiled() {
-        let canvas = Orientation::Portrait.canvas_px(300);
+        let canvas = PageSize::new(PageFormat::A4, Orientation::Portrait).canvas_px(300);
         let (mut rng, _) = make_rng(Some(1234));
         let mut layout = grid::build_layout(&[1.0; 6], canvas, 118, 47, &mut rng);
         let divider = layout.dividers(canvas, 118, 47).remove(0);
