@@ -3944,7 +3944,7 @@ fn paint_icon_strip(ui: &egui::Ui, strip: &IconStrip) {
         };
         egui::Image::from_bytes(uri, bytes)
             .tint(ink)
-            .paint_at(ui, button.shrink(4.0));
+            .paint_at(ui, button.shrink(3.0));
     }
 
     if let Some(index) = strip.hovered {

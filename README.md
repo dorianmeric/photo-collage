@@ -60,12 +60,18 @@ hold the button, and the new split locks in on release. ([full-quality webm](ass
 
 ![Dragging the border between two photos](assets/border-resize.gif)
 
-**Zooming and moving a photo inside its frame.** Hover a photo, then press and hold its magnifier
-(drag up-right to zoom in, down-left to zoom out) or its four-way arrow (drag to pan). The fourth
-button turns the photo 90° clockwise on each click — handy for a portrait shot in a landscape cell.
+**Dragging the page edge into a free-form sheet.** The outer edge of the paper is a handle too: dragging
+it resizes the whole sheet (here A4 becomes 273 × 297 mm) and the grid re-flows into the new ratio.
+*Use preset* puts it back. ([full-quality webm](assets/page-resize.webm))
+
+![Dragging the page edge to a free-form size, then returning to A4](assets/page-resize.gif)
+
+**Rotating, zooming and moving a photo inside its frame.** A single click on the ↻ button turns the photo
+90° clockwise; press and hold the magnifier to zoom (drag up-right to zoom in, down-left to zoom out) or
+the four-way arrow to pan. Each button's caption appears on a black pill while it is hovered.
 ([full-quality webm](assets/zoom-pan.webm))
 
-![Zooming and panning a photo inside its cell](assets/zoom-pan.gif)
+![Rotating, zooming and panning a photo inside its cell](assets/zoom-pan.gif)
 
 **Rerolling the layout.** Each press of *New Layout* picks a fresh seed and reshapes the whole grid,
 keeping the photos you already placed. ([full-quality webm](assets/new-layout.webm))
