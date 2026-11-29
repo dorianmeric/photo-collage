@@ -127,11 +127,13 @@ jobs:
           Maintainer: dorianmeric <d.meric@gmail.com>
           Homepage: https://github.com/${GITHUB_REPOSITORY}
           Description: Editorial photo collage builder for print
-           Turns a handful of photos into a print-ready collage on A4, US Letter, 16:9
-           or square pages. The grid is a randomised binary space partition, photos are
-           cropped rather than stretched, borders can be dragged, each photo can be
-           swapped, zoomed and panned, and the result is rendered at true print
-           resolution (300 PPI by default). Ships a GUI and a scriptable --export mode.
+           Turns a handful of photos into a print-ready collage on A4, US Letter,
+           4:3, 16:9, 21:9, 32:9 or square pages — or any size you drag the page edge
+           to. The grid is a randomised binary space partition, photos are cropped
+           rather than stretched, borders can be dragged, each photo can be swapped,
+           zoomed, panned or turned 90 degrees, and the result is rendered at true
+           print resolution (300 PPI by default). Ships a GUI and a scriptable
+           --export mode.
           EOF
 
           chmod 755 "$ROOT/DEBIAN"
@@ -217,10 +219,12 @@ jobs:
           body: |
             **${{ env.APP_NAME }}** — `photo-collage` ${{ github.ref_name }}
 
-            Turns a handful of photos into a print-ready collage: a randomised, lopsided
-            grid of A4, US Letter, 16:9 or square pages, with draggable borders, per-photo
-            swap / zoom / pan, white or black pages, and true print-resolution export
-            (300 PPI by default). Ships a GUI plus a scriptable `--export` mode.
+            A free, open-source photo collage maker: a randomised, lopsided grid of A4,
+            US Letter, 4:3, 16:9, 21:9, 32:9 or square pages — or any size you drag the
+            page edge to. Draggable borders, per-photo swap / zoom / pan / rotate,
+            white or black pages, and true print-resolution export (300 PPI by default).
+            Ships a GUI plus a scriptable `--export` mode. No account, no watermark, no
+            uploads — MIT licensed.
 
             **Downloads** — pick the archive for your platform and unpack it; the binary
             needs no runtime other than your OS's graphics stack. Debian/Ubuntu users can
