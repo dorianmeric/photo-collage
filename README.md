@@ -48,6 +48,8 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 - **Resize the borders** — hover a border between two photos and it fills in grey with a resize
   cursor; drag it and the rest of the grid re-flows live (the two sides grow/shrink, everything
   still tiles, no cell can be crushed below 8%), then it locks in on release. Escape cancels.
+- **Never overwrites by accident** — if the export target already exists, a dialog asks **Overwrite**,
+  **Use a new name** (which writes `collage_2.jpg`, `collage_3.jpg`, … instead) or **Cancel**.
 - **Four page formats, both orientations** — A4 (210 × 297 mm), US Letter (8.5 × 11 in),
   16:9 (297 mm long edge) and Square (210 × 210 mm), each in portrait or landscape. The toolbar
   lists the millimetre size next to every format and the resulting pixel size next to the PPI
@@ -108,8 +110,11 @@ photo-collage-script photos/*.jpg
    combo beside it turns that page **Portrait** or **Landscape**.
 8. **PPI** sets the export resolution: drag it, or click and type any value from 72 to 1200. The
    muted label beside it (`2480×3508 px` at the default 300) shows the page size you will get.
-9. **Export** writes to the preset path (from `--output`); **Save as…** picks a new one.
-   **Show Log** reveals the activity log with the reason for anything that failed.
+9. **Export** writes to the preset path (from `--output`); if that file is already there you get a dialog
+   offering **Overwrite**, **Use a new name** (it shows the suffixed name it will use, e.g.
+   `collage_2.jpg`) or **Cancel**. **Save as…** picks a new path (the native dialog asks about
+   overwriting itself). **Show Log** reveals the activity log with the reason for anything that
+   failed.
 
 The toolbar also shows the seed of the layout on screen, so a grid you like can be reproduced with
 `--seed`.
@@ -221,7 +226,7 @@ src/app.rs      eframe/egui front-end: preview, interactions, export, panels
 ## Development
 
 ```bash
-cargo test        # 52 unit tests: geometry, framing, deletion, drag-and-drop, page formats, CLI validation, saving
+cargo test        # 55 unit tests: geometry, framing, deletion, overwrite prompts, drag-and-drop, page formats, saving
 cargo clippy      # clean
 cargo fmt
 ```
@@ -240,6 +245,9 @@ single `Layout::swap` call.
 - Gestures, in one place: hover a photo and press its **⇄** button to swap, its **magnifier** to zoom
   or its **four-way arrow** to move the photo inside its frame; drag a border to resize; click to
   select; Delete to remove. Dragging on a photo body does nothing, by design.
+- Exporting never silently replaces a file when the target came from `--output` or a repeat press of
+  **Export**: the overwrite dialog appears instead. `--export` on the command line (and the native
+  *Save as* dialog) behave the traditional way and replace without asking.
 - Changing paper settings (format, orientation, margin, gap, PPI) or rerolling the grid discards
   manual swaps *and* manual border resizes.
 - A dragged border can shrink a side to 8% of its split but no further, so a grid can't be

@@ -113,6 +113,29 @@ enum CropDragKind {
     },
 }
 
+/// A pending export that collided with a file that already exists.
+///
+/// Holds both the path the user asked for and the suffixed alternative we would use for "use a new
+/// name", so the dialog can show exactly what will happen before anything is written.
+#[derive(Clone, Debug)]
+struct ExportConflict {
+    /// Where the user wanted to write (and would overwrite).
+    requested: PathBuf,
+    /// Free name to use instead, e.g. `collage_2.jpg`.
+    alternative: PathBuf,
+}
+
+/// Which way the user resolved an export conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictChoice {
+    /// Replace the existing file.
+    Overwrite,
+    /// Write to the suffixed name instead.
+    UseNewName,
+    /// Do nothing.
+    Cancel,
+}
+
 /// The three action buttons drawn over the hovered photo.
 ///
 /// Order matters: `buttons[0]` is swap, `buttons[1]` is zoom, `buttons[2]` is move.
@@ -322,6 +345,8 @@ pub struct CollageApp {
     resize: Option<ResizeState>,
     /// Active pan/zoom of a photo inside its cell, or `None`.
     crop_drag: Option<CropDrag>,
+    /// Export waiting on an overwrite decision, or `None`.
+    export_conflict: Option<ExportConflict>,
     /// One-line status for the status bar.
     status: Status,
     /// Background job in flight, if any.
@@ -398,6 +423,7 @@ impl CollageApp {
             drag: None,
             resize: None,
             crop_drag: None,
+            export_conflict: None,
             status,
             job: None,
             output_path: config.output.clone(),
@@ -584,17 +610,156 @@ impl CollageApp {
     ///
     /// # Output
     /// Sets `self.job` to an exporting job; completion updates the status bar and the log.
+    #[allow(dead_code)] // convenience wrapper; every UI path wants the overwrite question
     fn start_export(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.start_export_with(ctx, path, false);
+    }
+
+    /// Start an export, optionally asking first when the destination already exists.
+    ///
+    /// # What it does
+    /// Same as [`Self::start_export`], plus the overwrite question: with `ask_on_conflict` the
+    /// caller promises that nothing has asked the user yet (the preset `--output` path, or a repeat
+    /// press of the Export button), so an existing file opens the overwrite dialog instead of being
+    /// replaced silently. Paths that came from the native save dialog pass `false`, because that
+    /// dialog already asked.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// self.start_export_with(ctx, path, true);  // preset target
+    /// self.start_export_with(ctx, path, false); // just picked in the save dialog
+    /// ```
+    ///
+    /// # Output
+    /// Either sets `export_conflict` (dialog) or starts the export job.
+    fn start_export_with(&mut self, ctx: &egui::Context, path: PathBuf, ask_on_conflict: bool) {
         if self.job.is_some() {
             self.status = Status::warning("Still busy — wait for the current job to finish.");
             return;
         }
         if self.layout.is_empty() || self.photos.is_empty() {
             self.status = Status::warning("Nothing to export yet — load some photos first.")
-                .with_hint("Click 'Select Photos', then 'Export A4'.");
+                .with_hint("Click 'Select Photos', then 'Export'.");
             return;
         }
 
+        if ask_on_conflict && path.exists() {
+            let alternative = unique_sibling(&path);
+            info!(
+                "{} already exists; asking whether to overwrite or use {}",
+                path.display(),
+                alternative.display()
+            );
+            self.status = Status::warning(format!(
+                "{} already exists — waiting for your choice.",
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            ));
+            self.export_conflict = Some(ExportConflict {
+                requested: path,
+                alternative,
+            });
+            return;
+        }
+
+        self.spawn_export(ctx, path);
+    }
+
+    /// Draw the overwrite dialog and apply the user's answer.
+    ///
+    /// # What it does
+    /// Presents a modal with the conflicting path, an **Overwrite** button, a **Use a new name**
+    /// button that shows the suffixed name it would use (e.g. `collage_2.jpg`) and a **Cancel**
+    /// button. Choosing either export option closes the dialog and starts the export to the chosen
+    /// path; cancelling writes nothing.
+    ///
+    /// # How to use
+    /// Called once per frame from [`eframe::App::ui`]; a no-op when there is no conflict pending.
+    ///
+    /// # Output
+    /// May start an export job and update `output_path`/`status`.
+    fn export_conflict_modal(&mut self, ctx: &egui::Context) {
+        let Some(conflict) = self.export_conflict.clone() else {
+            return;
+        };
+
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("export-conflict")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("That file already exists");
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(format_path(&conflict.requested)).monospace());
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Use a new name")
+                    .on_hover_text(format!("Write to {}", format_path(&conflict.alternative)))
+                    .clicked()
+                {
+                    choice = Some(ConflictChoice::UseNewName);
+                }
+                if ui
+                    .button(egui::RichText::new("Overwrite").strong())
+                    .on_hover_text("Replace the existing file")
+                    .clicked()
+                {
+                    choice = Some(ConflictChoice::Overwrite);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(ConflictChoice::Cancel);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "A new name would be: {}",
+                    conflict
+                        .alternative
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                ))
+                .small()
+                .color(MUTED),
+            );
+        });
+
+        if let Some(choice) = choice {
+            self.export_conflict = None;
+            match choice {
+                ConflictChoice::Overwrite => {
+                    self.output_path = Some(conflict.requested.clone());
+                    self.spawn_export(ctx, conflict.requested);
+                }
+                ConflictChoice::UseNewName => {
+                    info!("writing to {} instead", conflict.alternative.display());
+                    self.output_path = Some(conflict.alternative.clone());
+                    self.spawn_export(ctx, conflict.alternative);
+                }
+                ConflictChoice::Cancel => {
+                    debug!("export cancelled at the overwrite prompt");
+                    self.status = Status::info("Export cancelled — nothing was overwritten.");
+                }
+            }
+        }
+    }
+
+    /// Render the page and write it, without any overwrite prompting.
+    ///
+    /// # What it does
+    /// Snapshots the layout into [`render::TileJob`]s, then renders and saves on a worker thread.
+    /// Because the snapshot is taken up front, changing the layout while the export runs cannot
+    /// corrupt the file.
+    ///
+    /// # How to use
+    /// Reached through [`Self::start_export_with`] once the destination is settled.
+    ///
+    /// # Output
+    /// Sets `self.job` to an exporting job; completion updates the status bar and the log.
+    fn spawn_export(&mut self, ctx: &egui::Context, path: PathBuf) {
         let jobs = render::jobs_for(&self.layout, &self.photo_paths());
         let total = jobs.len();
         let canvas = self.canvas_px();
@@ -1702,7 +1867,8 @@ impl CollageApp {
     /// Starts an export job, or opens the save dialog.
     fn export_clicked(&mut self, ctx: &egui::Context) {
         match self.output_path.clone() {
-            Some(path) => self.start_export(ctx, path),
+            // A preset target may already exist from an earlier export, so ask before replacing it.
+            Some(path) => self.start_export_with(ctx, path, true),
             None => self.pick_output_and_export(ctx),
         }
     }
@@ -1710,11 +1876,12 @@ impl CollageApp {
     /// Ask where to save, then export there.
     ///
     /// # What it does
-    /// Suggests `A4-Collage-<timestamp>.jpg`, starts in the last used folder, and remembers the
-    /// choice so the next "Export A4" reuses it.
+    /// Suggests `Collage-<timestamp>.jpg`, starts in the last used folder, and remembers the choice
+    /// so the next "Export" reuses it. The native dialog has already asked about overwriting, so the
+    /// in-app overwrite prompt is skipped for this path.
     ///
     /// # How to use
-    /// The "Save as…" button, or "Export A4" when no path is known yet.
+    /// The "Save as…" button, or "Export" when no path is known yet.
     ///
     /// # Output
     /// Starts an export job; cancelling leaves everything untouched.
@@ -1737,7 +1904,7 @@ impl CollageApp {
             Some(path) => {
                 let path = ensure_image_extension(path);
                 self.output_path = Some(path.clone());
-                self.start_export(ctx, path);
+                self.start_export_with(ctx, path, false);
             }
             None => {
                 debug!("export cancelled");
@@ -2824,6 +2991,7 @@ impl eframe::App for CollageApp {
         let ctx = ui.ctx().clone();
         self.poll_jobs(&ctx);
         self.handle_file_drops(&ctx);
+        self.export_conflict_modal(&ctx);
         self.refresh_log_snapshot();
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar_contents(ui, &ctx));
@@ -3225,6 +3393,69 @@ fn paint_move_glyph(painter: &egui::Painter, button: egui::Rect, ink: egui::Colo
     }
 }
 
+/// Find a free file name next to `path` by appending `_2`, `_3`, … before the extension.
+///
+/// # What it does
+/// `collage.jpg` → `collage_2.jpg` when `collage.jpg` exists, then `collage_3.jpg`, and so on. The
+/// suffix goes before the extension so the file type is preserved, and the longer left-to-right
+/// numbering keeps names sortable.
+///
+/// # How to use
+/// ```ignore
+/// let free = unique_sibling(Path::new("out/collage.jpg"));
+/// ```
+///
+/// # Output
+/// A path that does not currently exist (or, after 999 attempts, `path` itself).
+fn unique_sibling(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "collage".to_string());
+    let extension = path.extension().map(|ext| ext.to_os_string());
+
+    for suffix in 2..1000 {
+        let mut name = format!("{stem}_{suffix}");
+        if let Some(extension) = &extension {
+            name.push('.');
+            name.push_str(&extension.to_string_lossy());
+        }
+        let candidate = path.with_file_name(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Shorten a path for display in a dialog: keep the tail, drop redundant middle folders.
+///
+/// # What it does
+/// Uses the file name when the full path is long, so the dialog stays readable on 300-character
+/// Windows paths while still identifying the file.
+///
+/// # Output
+/// The full path when it is short, otherwise `…/<parent>/<file>`.
+fn format_path(path: &Path) -> String {
+    let full = path.display().to_string();
+    if full.chars().count() <= 64 {
+        return full;
+    }
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let parent = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    format!("…/{parent}/{file}")
+}
+
 /// Normalize a path returned by the native save dialog to a format the writer supports.
 ///
 /// # What it does
@@ -3311,6 +3542,7 @@ mod tests {
             drag: None,
             resize: None,
             crop_drag: None,
+            export_conflict: None,
             status: Status::info("test"),
             job: None,
             output_path: None,
@@ -3611,6 +3843,77 @@ mod tests {
             assert!((button.width() - ICON_SIZE).abs() < 1e-3);
             assert!(canvas.contains_rect(button));
         }
+    }
+
+    /// An existing file must produce a suffixed alternative for the overwrite dialog.
+    #[test]
+    fn unique_sibling_appends_increasing_numbers() {
+        let dir = std::env::temp_dir().join("pcs-unique-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("collage.jpg");
+
+        // Nothing there yet: the requested name is free.
+        assert_eq!(unique_sibling(&base), base);
+
+        std::fs::write(&base, b"x").unwrap();
+        assert_eq!(unique_sibling(&base), dir.join("collage_2.jpg"));
+
+        std::fs::write(dir.join("collage_2.jpg"), b"x").unwrap();
+        assert_eq!(unique_sibling(&base), dir.join("collage_3.jpg"));
+
+        // The extension is preserved (including PNG), and a name without one still works.
+        std::fs::write(dir.join("page.png"), b"x").unwrap();
+        assert_eq!(
+            unique_sibling(&dir.join("page.png")),
+            dir.join("page_2.png")
+        );
+        std::fs::write(dir.join("noext"), b"x").unwrap();
+        assert_eq!(unique_sibling(&dir.join("noext")), dir.join("noext_2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Exporting onto an existing preset must wait for the user instead of overwriting.
+    #[test]
+    fn export_to_an_existing_file_asks_first() {
+        let dir = std::env::temp_dir().join("pcs-export-conflict");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("collage.jpg");
+        std::fs::write(&target, b"old collage").unwrap();
+
+        let (ctx, mut app) = test_app(3);
+        app.start_export_with(&ctx, target.clone(), true);
+
+        // No job started; the dialog is pending with a sensible alternative.
+        assert!(app.job.is_none(), "must not export before the user chooses");
+        let conflict = app
+            .export_conflict
+            .clone()
+            .expect("conflict should be queued");
+        assert_eq!(conflict.requested, target);
+        assert_eq!(conflict.alternative, dir.join("collage_2.jpg"));
+        assert_eq!(app.status.severity, Severity::Warning);
+
+        // A fresh name needs no question at all.
+        let (_ctx2, mut app2) = test_app(3);
+        app2.start_export_with(&ctx, dir.join("fresh.jpg"), true);
+        assert!(app2.export_conflict.is_none());
+        assert!(app2.job.is_some(), "a free name exports straight away");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Long paths must be shortened for the dialog without losing the file name.
+    #[test]
+    fn dialog_paths_keep_the_file_name() {
+        let long =
+            Path::new("C:/Users/somebody/Pictures/2024/Holiday/very long folder name/collage.jpg");
+        let shown = format_path(long);
+        assert!(shown.ends_with("collage.jpg"), "{shown}");
+        assert!(shown.chars().count() <= 64, "{shown}");
+        assert_eq!(format_path(Path::new("a.jpg")), "a.jpg");
     }
 
     /// The border must sit under the cursor, not half a gutter away from it.
