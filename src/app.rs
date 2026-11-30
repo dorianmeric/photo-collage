@@ -81,6 +81,18 @@ const DROP_GREEN: egui::Color32 = egui::Color32::from_rgb(80, 220, 130);
 const DIVIDER_HOVER: egui::Color32 = egui::Color32::from_rgb(140, 200, 255);
 /// A border that is actively being dragged: a deeper blue, so the hover state stays distinguishable.
 const DIVIDER_DRAG: egui::Color32 = egui::Color32::from_rgb(70, 150, 255);
+/// Extra grab room either side of a border, in screen points.
+///
+/// With a zero gap there is no gutter strip at all, so without this the border would be impossible
+/// to grab (and impossible to see). The band is also what gets painted when the gap is zero.
+const DIVIDER_GRAB_PAD: f32 = 4.0;
+
+/// Prefix of the export names this app invents (`Collage-20260101-120000.jpg`).
+///
+/// A remembered name that starts with this is treated as ours and gets a fresh timestamp on the
+/// next **Export…**; anything else is a name the user chose and is offered back unchanged.
+const GENERATED_NAME_PREFIX: &str = "Collage-";
+
 /// Success text.
 const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(120, 220, 150);
 /// Warning text.
@@ -1870,13 +1882,17 @@ impl CollageApp {
     /// Handle hover and drag-start for the cell borders.
     ///
     /// # What it does
-    /// Each divider gets a small interaction area around its gutter strip (inflated so a 4 mm gap
-    /// stays easy to grab when the page is scaled down). Hovering fills the strip light blue via the
-    /// returned index and shows a resize cursor; starting a drag there begins a resize.
+    /// Each divider gets a small interaction area around its gutter strip, inflated by
+    /// [`DIVIDER_GRAB_PAD`] so a thin gap stays easy to grab when the page is scaled down — and so
+    /// a *zero* gap still has a band to hit, since the strip itself would then have no area.
+    /// Hovering fills the strip light blue via the returned index and shows a resize cursor;
+    /// starting a drag there begins a resize.
     ///
     /// # How to use
-    /// Called from [`Self::canvas_ui`] before the cell interactions, with the dividers and their
-    /// screen-space strips for the current frame.
+    /// Called from [`Self::canvas_ui`] *after* the cell interactions, with the dividers and their
+    /// screen-space strips for the current frame. egui gives overlapping widgets to the last one
+    /// registered, and with a zero gap the cells tile the whole page, so a border registered first
+    /// would never receive a hit.
     ///
     /// # Output
     /// `Some(index)` of the divider under the cursor (for the blue fill), and may set `self.resize`.
@@ -1925,7 +1941,8 @@ impl CollageApp {
     /// # What it does
     /// Paints the gutter strip in blue — light blue while merely hovered, a deeper blue while it is
     /// being dragged — so it is obvious which border will move. The strip is the real gap between
-    /// two cells, so no photo pixels are covered.
+    /// two cells, so no photo pixels are covered. When the gap is zero there is no such strip, so
+    /// the grab band is painted instead: a border you cannot see is a border you cannot find.
     ///
     /// # How to use
     /// Called from [`Self::canvas_ui`] after the photos are painted.
@@ -1955,7 +1972,19 @@ impl CollageApp {
         } else {
             DIVIDER_HOVER
         };
-        painter.rect_filled(*strip, 0.0, colour);
+        // With a zero gap the real gutter has no area, so the hover highlight would be invisible.
+        // Shrink the grab band back to the gutter and paint that when it still has thickness;
+        // otherwise paint the band, which is the only footprint the border has.
+        let gutter = match dividers[index].axis {
+            Axis::Vertical => strip.shrink2(egui::vec2(DIVIDER_GRAB_PAD, 0.0)),
+            Axis::Horizontal => strip.shrink2(egui::vec2(0.0, DIVIDER_GRAB_PAD)),
+        };
+        let fill = if gutter.width() > 0.5 && gutter.height() > 0.5 {
+            gutter
+        } else {
+            *strip
+        };
+        painter.rect_filled(fill, 0.0, colour);
     }
 
     /// Track the dragged cell under the cursor and commit (or cancel) the swap on release.
@@ -2088,9 +2117,18 @@ impl CollageApp {
     /// *and* the file name, then renders and writes there. The dialog opens in the last used folder
     /// with a name filled in, so accepting it takes one keystroke:
     ///
-    /// * the remembered path (`--output`, or the previous export) when that file is free;
-    /// * its `_2`/`_3` sibling when it already exists, so pressing Enter never clobbers a file;
-    /// * `Collage-<timestamp>.jpg` when nothing is remembered.
+    /// * a name the user chose (`--output`, or a name typed in the dialog) is offered as-is;
+    /// * a name the app generated is re-stamped with the *current* time, so the file records when
+    ///   you exported rather than when you loaded the photos;
+    /// * `_2`/`_3` is appended when the name already exists, so pressing Enter never clobbers a
+    ///   file;
+    /// * `Collage-<timestamp>.jpg` in the working directory when nothing is remembered.
+    ///
+    /// The folder is always remembered, so repeat exports still land where you left off.
+    ///
+    /// The dialog offers three formats: JPEG (print quality, carries the DPI tag), PNG (lossless)
+    /// and AVIF (smallest, for sharing). The extension the user picks decides the encoder; see
+    /// [`render::save_image`].
     ///
     /// The native picker already asks before replacing an existing file, so the in-app overwrite
     /// dialog is not repeated for this path.
@@ -2106,12 +2144,14 @@ impl CollageApp {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "Collage.jpg".to_string());
+        debug!("export dialog pre-filled with {}", suggested.display());
 
         let mut dialog = rfd::FileDialog::new()
             .set_title("Export the collage")
             .set_file_name(&file_name)
             .add_filter("JPEG (print quality)", &["jpg", "jpeg"])
-            .add_filter("PNG (lossless)", &["png"]);
+            .add_filter("PNG (lossless)", &["png"])
+            .add_filter("AVIF (smallest)", &["avif"]);
         if let Some(directory) = suggested.parent() {
             dialog = dialog.set_directory(directory);
         }
@@ -2132,10 +2172,14 @@ impl CollageApp {
     /// The path to pre-fill in the export dialog.
     ///
     /// # What it does
-    /// Prefers the remembered destination, but never suggests a file that already exists — it uses
-    /// the suffixed sibling instead (the same `_2`, `_3` rule the overwrite dialog offers), so
-    /// accepting the dialog can't silently replace an earlier export. Falls back to a timestamped
-    /// name in the working directory when nothing is remembered.
+    /// Keeps the remembered folder but re-stamps the timestamp on every call, so the default name
+    /// reflects the moment the user pressed **Export…** rather than the moment the photos were
+    /// loaded. A name the user chose (`--output`, or one typed in the dialog) is kept verbatim —
+    /// only the generated `Collage-<timestamp>` names are refreshed. Either way the result never
+    /// points at an existing file: it uses the suffixed sibling instead (the same `_2`, `_3` rule
+    /// the overwrite dialog offers), so accepting the dialog can't silently replace an earlier
+    /// export. Falls back to a timestamped name in the working directory when nothing is
+    /// remembered.
     ///
     /// # How to use
     /// ```ignore
@@ -2145,10 +2189,34 @@ impl CollageApp {
     /// # Output
     /// An absolute-ish path whose parent is used as the dialog's starting folder.
     fn suggested_export_path(&self) -> PathBuf {
+        // Read the clock here, not at load time: the default name should say when the export
+        // happened. Called from `export_clicked`, so this is the button press.
+        let stamp = logging::utc_compact_timestamp();
         match &self.output_path {
-            Some(path) if !path.exists() => path.clone(),
-            Some(path) => unique_sibling(path),
-            None => PathBuf::from(format!("Collage-{}.jpg", logging::utc_compact_timestamp())),
+            Some(previous) => {
+                let name = previous
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                // Only names this app generated are re-stamped; a name the user chose survives.
+                if name.starts_with(GENERATED_NAME_PREFIX) {
+                    let folder = previous.parent().unwrap_or_else(|| Path::new(""));
+                    let extension = previous
+                        .extension()
+                        .map(|extension| extension.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "jpg".to_string());
+                    unique_sibling(
+                        &folder.join(format!("{GENERATED_NAME_PREFIX}{stamp}.{extension}")),
+                    )
+                } else if previous.exists() {
+                    unique_sibling(previous)
+                } else {
+                    previous.clone()
+                }
+            }
+            None => unique_sibling(&PathBuf::from(format!(
+                "{GENERATED_NAME_PREFIX}{stamp}.jpg"
+            ))),
         }
     }
 
@@ -3224,8 +3292,9 @@ impl CollageApp {
         let dividers =
             self.layout
                 .dividers((canvas_w, canvas_h), self.margin_px(), self.gutter_px());
-        // Hit areas are inflated a few pixels along the drag axis so a thin gap stays grabbable on a
-        // scaled-down page; the blue fill itself uses the real strip so no photo pixels are hidden.
+        // Hit areas are inflated so a thin gap stays grabbable on a scaled-down page, and so a
+        // zero gap still has a band to hit: `expand2` leaves `2 * DIVIDER_GRAB_PAD` points of width
+        // even when the gutter itself is zero. The blue fill uses the real gutter when it has any.
         let divider_strips: Vec<egui::Rect> = dividers
             .iter()
             .map(|divider| {
@@ -3234,8 +3303,8 @@ impl CollageApp {
                     egui::vec2(divider.strip.w as f32, divider.strip.h as f32) * scale,
                 );
                 match divider.axis {
-                    Axis::Vertical => strip.expand2(egui::vec2(4.0, 0.0)),
-                    Axis::Horizontal => strip.expand2(egui::vec2(0.0, 4.0)),
+                    Axis::Vertical => strip.expand2(egui::vec2(DIVIDER_GRAB_PAD, 0.0)),
+                    Axis::Horizontal => strip.expand2(egui::vec2(0.0, DIVIDER_GRAB_PAD)),
                 }
             })
             .collect();
@@ -3552,8 +3621,6 @@ impl CollageApp {
         let mut hovered_divider = None;
         let mut icon_strip = None;
         if self.job.is_none() {
-            hovered_divider = self.handle_divider_interactions(ui, &dividers, &divider_strips);
-            self.update_resize(ui, page.min, scale);
             self.handle_delete_key(ui.ctx());
             // A live resize, swap-drag or framing gesture owns the pointer; cell clicks and corner
             // handles must not fight it.
@@ -3571,6 +3638,12 @@ impl CollageApp {
                     }
                 }
             }
+            // Borders are registered *after* the cells so their grab band sits on top. egui resolves
+            // overlapping widgets in favour of the last one registered, and with a zero gap the
+            // cells tile the whole page: registered first, the border band would lose every hit and
+            // the border could not be grabbed at all.
+            hovered_divider = self.handle_divider_interactions(ui, &dividers, &divider_strips);
+            self.update_resize(ui, page.min, scale);
         }
 
         // Interactions can change the layout (a photo deleted, a border moved), so re-derive the
@@ -4070,8 +4143,8 @@ fn format_path(path: &Path) -> String {
 /// Normalize a path returned by the native save dialog to a format the writer supports.
 ///
 /// # What it does
-/// The save dialog lets the user type anything, but [`render::save_image`] only writes JPEG and
-/// PNG (it picks the encoder from the extension). Keeping, say, `collage.webp` would silently
+/// The save dialog lets the user type anything, but [`render::save_image`] only writes JPEG, PNG
+/// and AVIF (it picks the encoder from the extension). Keeping, say, `collage.webp` would silently
 /// write JPEG bytes under a misleading name, so anything unrecognised becomes `.jpg` — the same
 /// rule the CLI applies.
 ///
@@ -4081,8 +4154,8 @@ fn format_path(path: &Path) -> String {
 /// ```
 ///
 /// # Output
-/// The original path when it ends in `.jpg`/`.jpeg`/`.png`, otherwise the same path with its
-/// extension replaced by `jpg` (a warning is logged when the name had to change).
+/// The original path when it ends in `.jpg`/`.jpeg`/`.png`/`.avif`, otherwise the same path with
+/// its extension replaced by `jpg` (a warning is logged when the name had to change).
 fn ensure_image_extension(path: PathBuf) -> PathBuf {
     let supported = path
         .extension()
@@ -4090,7 +4163,7 @@ fn ensure_image_extension(path: PathBuf) -> PathBuf {
         .map(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png"
+                "jpg" | "jpeg" | "png" | "avif"
             )
         })
         .unwrap_or(false);
@@ -4100,7 +4173,7 @@ fn ensure_image_extension(path: PathBuf) -> PathBuf {
     } else {
         let normalized = path.with_extension("jpg");
         warn!(
-            "{} is not a JPEG or PNG name; exporting as {}",
+            "{} is not a JPEG, PNG or AVIF name; exporting as {}",
             path.display(),
             normalized.display()
         );
@@ -4586,6 +4659,36 @@ mod tests {
         assert_eq!(app.suggested_export_path(), dir.join("collage_2.jpg"));
         std::fs::write(dir.join("collage_2.jpg"), b"x").unwrap();
         assert_eq!(app.suggested_export_path(), dir.join("collage_3.jpg"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name the app generated is re-stamped on every click; a name the user chose is not.
+    #[test]
+    fn suggested_export_path_restamps_generated_names() {
+        let dir = std::env::temp_dir().join("pcs-restamp-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A name this app generated (an old timestamp): the stamp must be refreshed, the folder and
+        // extension kept. Otherwise the dialog would keep proposing the time of the *first* export.
+        let (_ctx, mut app) = test_app(2);
+        app.output_path = Some(dir.join("Collage-20200101-000000.png"));
+        let suggested = app.suggested_export_path();
+        assert_eq!(suggested.parent(), Some(dir.as_path()));
+        let name = suggested.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("Collage-"), "{name}");
+        assert!(name.ends_with(".png"), "{name}");
+        assert_ne!(
+            name, "Collage-20200101-000000.png",
+            "the stale stamp must be replaced"
+        );
+        assert!(!suggested.exists(), "{name} must not exist yet");
+
+        // A name the user chose is offered back unchanged, so a deliberate name survives.
+        let chosen = dir.join("my-wall.jpg");
+        app.output_path = Some(chosen.clone());
+        assert_eq!(app.suggested_export_path(), chosen);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

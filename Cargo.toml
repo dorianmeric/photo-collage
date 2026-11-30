@@ -15,7 +15,10 @@ categories = ["graphics", "multimedia::images"]
 clap = { version = "4.6", features = ["derive", "cargo"] }
 eframe = "0.37.0"
 egui_extras = { version = "0.37", features = ["svg"] }
-image = "0.25.10"
+# `avif` pulls in `ravif` (pure-Rust AV1) so the exporter can write .avif as well as
+# JPEG and PNG. Decoding AVIF input photos would need the `avif-native` feature and a C
+# decoder, which we deliberately do not pull in.
+image = { version = "0.25.10", features = ["avif"] }
 log = "0.4"
 rand = "0.10.4"
 rayon = "1.12.0"
