@@ -1,0 +1,29 @@
+[package]
+name = "collage-api"
+description = "PhotoCollage REST API: render collages from uploaded photos with actix-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "collage-api"
+path = "src/main.rs"
+
+[dependencies]
+collage-core.workspace = true
+collage-utils.workspace = true
+actix-web = { workspace = true, features = ["macros"] }
+actix-multipart.workspace = true
+actix-cors.workspace = true
+actix-files.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+actix-web = { workspace = true, features = ["macros"] }
+image.workspace = true

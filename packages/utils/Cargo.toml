@@ -1,0 +1,12 @@
+[package]
+name = "collage-utils"
+description = "Small shared helpers for PhotoCollage front-ends: logging, paths, timestamps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+log.workspace = true

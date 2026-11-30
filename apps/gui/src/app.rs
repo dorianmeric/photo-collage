@@ -24,13 +24,18 @@ use image::GenericImageView;
 use log::{debug, error, info, trace, warn};
 use rayon::prelude::*;
 
-use crate::cli::Config;
-use crate::grid::{
-    self, Axis, Crop, Divider, Layout, MAX_DPI, MIN_DPI, Orientation, Page, PageEdge, PageFormat,
-    Rotation,
+use collage_core::layout::{
+    self as grid, Axis, Crop, Divider, Layout, MAX_DPI, MIN_DPI, Orientation, Page, PageEdge,
+    PageFormat, Rotation,
 };
-use crate::logging::{self, Entry, LogStore};
-use crate::render::{self, PageBorder};
+use collage_core::render::{self, PageBorder};
+use collage_core::source::FileSource;
+use collage_utils::logging::{self, Entry, LogStore};
+use collage_utils::paths::{
+    ensure_output_path, format_path, images_in_folder, truncate_left, unique_sibling,
+};
+
+use crate::Startup;
 
 /// Height of the blue band painted along a page edge while it is hovered or dragged.
 const PAGE_EDGE_BAND: f32 = 4.0;
@@ -573,27 +578,35 @@ impl CollageApp {
     /// Create the app from a validated [`Config`], wiring up the log buffer.
     ///
     /// # What it does
-    /// Seeds every field from the CLI, switches to the dark theme (photos look better on it), and
-    /// immediately starts loading the photos passed on the command line.
+    /// Seeds every field from the launch settings, switches to the dark theme (photos look better
+    /// on it), and immediately starts loading the photos passed on the command line.
     ///
     /// # How to use
     /// ```ignore
-    /// eframe::run_native("app", options, Box::new(move |cc| Ok(Box::new(CollageApp::new(cc, config, logs)))))
+    /// eframe::run_native("app", options, Box::new(move |cc| Ok(Box::new(CollageApp::new(cc, startup, logs)))))
     /// ```
     ///
     /// # Output
     /// A ready-to-paint `CollageApp`; no I/O happens synchronously (loading is on a worker thread).
-    pub fn new(cc: &eframe::CreationContext, config: Config, logs: Arc<LogStore>) -> Self {
+    pub fn new(cc: &eframe::CreationContext, startup: Startup, logs: Arc<LogStore>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         // Teaches egui to turn the `bytes://*.svg` icon assets into textures; without it the
         // action buttons would paint nothing at all.
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
-        let mut status = if config.photos.is_empty() {
+        // GUI-only launch extras; the page and quality settings come from the shared options.
+        let Startup {
+            photos,
+            output,
+            options,
+        } = startup;
+        let config = &options;
+
+        let mut status = if photos.is_empty() {
             Status::info("Select 6–12 photos to begin, then hover a photo for its action buttons.")
                 .with_hint("⇄ swaps two photos, the magnifier zooms, the arrows move the photo, ↻ turns it 90°.")
         } else {
-            Status::info(format!("Loading {} photo(s) …", config.photos.len()))
+            Status::info(format!("Loading {} photo(s) …", photos.len()))
         };
 
         // A high `--dpi` is legitimate but expensive; say so instead of letting the user wonder why
@@ -631,7 +644,7 @@ impl CollageApp {
             export_conflict: None,
             status,
             job: None,
-            output_path: config.output.clone(),
+            output_path: output.clone(),
             failed_photos: Vec::new(),
             logs,
             log_revision: 0,
@@ -641,8 +654,8 @@ impl CollageApp {
             log_errors_only: false,
         };
 
-        if !config.photos.is_empty() {
-            app.start_load(&cc.egui_ctx, config.photos, false);
+        if !photos.is_empty() {
+            app.start_load(&cc.egui_ctx, photos, false);
         }
         info!(
             "ready: {} on a {} page ({} PPI, margin {} mm, gap {} mm)",
@@ -686,17 +699,12 @@ impl CollageApp {
         grid::mm_to_px(self.gap_mm, self.dpi)
     }
 
-    /// Paths of the loaded photos plus their rotations, in load order (the indexing the layout
-    /// refers to). Rotation travels with the photo, so the exporter sees the same angle as the
-    /// preview.
-    fn photo_refs(&self) -> Vec<render::PhotoRef> {
-        self.photos
-            .iter()
-            .map(|photo| render::PhotoRef {
-                path: photo.path.clone(),
-                rotation: photo.rotation,
-            })
-            .collect()
+    /// Rotations of the loaded photos, in load order (the indexing the layout refers to).
+    ///
+    /// Rotation travels with the photo, so the exporter sees the same angle as the preview, while
+    /// zoom and pan belong to the cell (they live in [`Layout::crop`]).
+    fn rotations(&self) -> Vec<Rotation> {
+        self.photos.iter().map(|photo| photo.rotation).collect()
     }
 
     /// Which photo to draw in a cell, *including* the uncommitted drag preview.
@@ -983,7 +991,8 @@ impl CollageApp {
     /// # Output
     /// Sets `self.job` to an exporting job; completion updates the status bar and the log.
     fn spawn_export(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let jobs = render::jobs_for(&self.layout, &self.photo_refs());
+        let paths: Vec<PathBuf> = self.photos.iter().map(|photo| photo.path.clone()).collect();
+        let jobs = render::jobs_for(&self.layout, &self.rotations());
         let total = jobs.len();
         let canvas = self.canvas_px();
         let dpi = self.dpi;
@@ -1003,12 +1012,15 @@ impl CollageApp {
             .name("collage-exporter".to_string())
             .spawn(move || {
                 let started = Instant::now();
+                // The source re-reads each photo at full resolution, exactly like the CLI does.
+                let source = FileSource::new(&paths);
                 // The progress closure only borrows `tx`/`worker_ctx`, so they stay usable after
                 // the render call returns.
-                let outcome = render::render_collage(&jobs, canvas, border, |done, total| {
-                    let _ = tx.send(ExportMsg::Progress { done, total });
-                    worker_ctx.request_repaint();
-                });
+                let outcome =
+                    render::render_collage(&jobs, &source, canvas, border, |done, total| {
+                        let _ = tx.send(ExportMsg::Progress { done, total });
+                        worker_ctx.request_repaint();
+                    });
 
                 for failure in &outcome.failures {
                     warn!("{failure}");
@@ -2158,7 +2170,7 @@ impl CollageApp {
 
         match dialog.save_file() {
             Some(path) => {
-                let path = ensure_image_extension(path);
+                let path = ensure_output_path(path);
                 self.output_path = Some(path.clone());
                 self.start_export_with(ctx, path, false);
             }
@@ -3852,65 +3864,6 @@ fn pan_from_delta(
     )
 }
 
-/// Collect the image files directly inside `folder`, sorted by name.
-///
-/// # What it does
-/// Supports dropping a folder from Explorer: one level of `read_dir`, filtered by the extensions
-/// the app can decode. Sorting keeps the load order (and therefore the photo numbering) stable.
-///
-/// # How to use
-/// ```ignore
-/// let paths = images_in_folder(Path::new("C:/Photos/Holiday"))?;
-/// ```
-///
-/// # Output
-/// The image paths (possibly empty) or the I/O error from reading the folder.
-fn images_in_folder(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    const EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "tif", "tiff"];
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(folder)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let supported = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(|extension| {
-                EXTENSIONS
-                    .iter()
-                    .any(|known| extension.eq_ignore_ascii_case(known))
-            })
-            .unwrap_or(false);
-        if supported {
-            found.push(path);
-        }
-    }
-    found.sort();
-    Ok(found)
-}
-
-/// Shorten a long path for an on-screen label, keeping its tail (the file name) intact.
-///
-/// # What it does
-/// `…/2024/Holiday/IMG_0042.jpg` instead of a string that runs off the window. Character counting
-/// (not bytes) keeps it safe for non-ASCII paths.
-///
-/// # Output
-/// The original string when it is short enough, otherwise an ellipsis plus its tail.
-fn truncate_left(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
-    }
-    let tail: String = text
-        .chars()
-        .skip(count - max_chars.saturating_sub(1))
-        .collect();
-    format!("…{tail}")
-}
-
 /// Where the icon strip for a cell goes: centred on the photo, kept inside the canvas.
 ///
 /// # What it does
@@ -3986,10 +3939,10 @@ fn paint_photo_quad(
 ///
 /// Bootstrap Icons (MIT — see `assets/icons/LICENSE`), with each file's fill pinned to white so the
 /// icon can be tinted per button state.
-const ICON_SWAP: &[u8] = include_bytes!("../assets/icons/swap.svg");
-const ICON_ZOOM: &[u8] = include_bytes!("../assets/icons/zoom.svg");
-const ICON_MOVE: &[u8] = include_bytes!("../assets/icons/move.svg");
-const ICON_ROTATE: &[u8] = include_bytes!("../assets/icons/rotate-cw.svg");
+const ICON_SWAP: &[u8] = include_bytes!("../../../assets/icons/swap.svg");
+const ICON_ZOOM: &[u8] = include_bytes!("../../../assets/icons/zoom.svg");
+const ICON_MOVE: &[u8] = include_bytes!("../../../assets/icons/move.svg");
+const ICON_ROTATE: &[u8] = include_bytes!("../../../assets/icons/rotate-cw.svg");
 
 /// The caption shown under each button while it is hovered.
 const ICON_CAPTIONS: [&str; 4] = [
@@ -4077,114 +4030,10 @@ fn paint_icon_strip(ui: &egui::Ui, strip: &IconStrip) {
     }
 }
 
-/// Find a free file name next to `path` by appending `_2`, `_3`, … before the extension.
-///
-/// # What it does
-/// `collage.jpg` → `collage_2.jpg` when `collage.jpg` exists, then `collage_3.jpg`, and so on. The
-/// suffix goes before the extension so the file type is preserved, and the longer left-to-right
-/// numbering keeps names sortable.
-///
-/// # How to use
-/// ```ignore
-/// let free = unique_sibling(Path::new("out/collage.jpg"));
-/// ```
-///
-/// # Output
-/// A path that does not currently exist (or, after 999 attempts, `path` itself).
-fn unique_sibling(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
-    }
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_string())
-        .unwrap_or_else(|| "collage".to_string());
-    let extension = path.extension().map(|ext| ext.to_os_string());
-
-    for suffix in 2..1000 {
-        let mut name = format!("{stem}_{suffix}");
-        if let Some(extension) = &extension {
-            name.push('.');
-            name.push_str(&extension.to_string_lossy());
-        }
-        let candidate = path.with_file_name(name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    path.to_path_buf()
-}
-
-/// Shorten a path for display in a dialog: keep the tail, drop redundant middle folders.
-///
-/// # What it does
-/// Uses the file name when the full path is long, so the dialog stays readable on 300-character
-/// Windows paths while still identifying the file.
-///
-/// # Output
-/// The full path when it is short, otherwise `…/<parent>/<file>`.
-fn format_path(path: &Path) -> String {
-    let full = path.display().to_string();
-    if full.chars().count() <= 64 {
-        return full;
-    }
-    let file = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let parent = path
-        .parent()
-        .and_then(|parent| parent.file_name())
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_default();
-    format!("…/{parent}/{file}")
-}
-
-/// Normalize a path returned by the native save dialog to a format the writer supports.
-///
-/// # What it does
-/// The save dialog lets the user type anything, but [`render::save_image`] only writes JPEG, PNG
-/// and AVIF (it picks the encoder from the extension). Keeping, say, `collage.webp` would silently
-/// write JPEG bytes under a misleading name, so anything unrecognised becomes `.jpg` — the same
-/// rule the CLI applies.
-///
-/// # How to use
-/// ```ignore
-/// let path = ensure_image_extension(chosen_path); // collage -> collage.jpg, collage.webp -> collage.jpg
-/// ```
-///
-/// # Output
-/// The original path when it ends in `.jpg`/`.jpeg`/`.png`/`.avif`, otherwise the same path with
-/// its extension replaced by `jpg` (a warning is logged when the name had to change).
-fn ensure_image_extension(path: PathBuf) -> PathBuf {
-    let supported = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "avif"
-            )
-        })
-        .unwrap_or(false);
-
-    if supported {
-        path
-    } else {
-        let normalized = path.with_extension("jpg");
-        warn!(
-            "{} is not a JPEG, PNG or AVIF name; exporting as {}",
-            path.display(),
-            normalized.display()
-        );
-        normalized
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grid::{MAX_RATIO, MIN_RATIO, Orientation, PageFormat, PageSize, make_rng};
+    use collage_core::layout::{MAX_RATIO, MIN_RATIO, Orientation, PageFormat, PageSize, make_rng};
     use std::sync::Arc;
 
     /// The default page used by most of these tests.
@@ -4445,41 +4294,6 @@ mod tests {
         assert_eq!(app.status.severity, Severity::Error);
     }
 
-    /// Folder drops must pick up the image files inside, and nothing else.
-    #[test]
-    fn folders_are_scanned_for_images() {
-        let dir = std::env::temp_dir().join("pcs-folder-drop");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for name in ["b.JPG", "a.png", "notes.txt", "c.webp"] {
-            std::fs::write(dir.join(name), b"x").unwrap();
-        }
-        std::fs::create_dir_all(dir.join("nested")).unwrap();
-
-        let found = images_in_folder(&dir).unwrap();
-        let names: Vec<String> = found
-            .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
-            .collect();
-        assert_eq!(
-            names,
-            vec!["a.png", "b.JPG", "c.webp"],
-            "sorted, images only"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Long paths must be shortened without cutting the file name off.
-    #[test]
-    fn long_paths_are_truncated_on_the_left() {
-        let long = "C:/Users/someone/Pictures/2024/Holiday/IMG_0042.jpg";
-        let short = truncate_left(long, 20);
-        assert!(short.starts_with('…'));
-        assert!(short.ends_with("IMG_0042.jpg"));
-        assert_eq!(short.chars().count(), 20);
-        assert_eq!(truncate_left("a.jpg", 20), "a.jpg");
-    }
-
     /// A real dropped-file event must reach the loader and grow the collage.
     ///
     /// This drives the same path Explorer does: an egui `dropped_files` event → `handle_file_drops`
@@ -4693,35 +4507,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An existing file must produce a suffixed alternative for the overwrite dialog.
-    #[test]
-    fn unique_sibling_appends_increasing_numbers() {
-        let dir = std::env::temp_dir().join("pcs-unique-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let base = dir.join("collage.jpg");
-
-        // Nothing there yet: the requested name is free.
-        assert_eq!(unique_sibling(&base), base);
-
-        std::fs::write(&base, b"x").unwrap();
-        assert_eq!(unique_sibling(&base), dir.join("collage_2.jpg"));
-
-        std::fs::write(dir.join("collage_2.jpg"), b"x").unwrap();
-        assert_eq!(unique_sibling(&base), dir.join("collage_3.jpg"));
-
-        // The extension is preserved (including PNG), and a name without one still works.
-        std::fs::write(dir.join("page.png"), b"x").unwrap();
-        assert_eq!(
-            unique_sibling(&dir.join("page.png")),
-            dir.join("page_2.png")
-        );
-        std::fs::write(dir.join("noext"), b"x").unwrap();
-        assert_eq!(unique_sibling(&dir.join("noext")), dir.join("noext_2"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// Exporting onto an existing preset must wait for the user instead of overwriting.
     #[test]
     fn export_to_an_existing_file_asks_first() {
@@ -4751,17 +4536,6 @@ mod tests {
         assert!(app2.job.is_some(), "a free name exports straight away");
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Long paths must be shortened for the dialog without losing the file name.
-    #[test]
-    fn dialog_paths_keep_the_file_name() {
-        let long =
-            Path::new("C:/Users/somebody/Pictures/2024/Holiday/very long folder name/collage.jpg");
-        let shown = format_path(long);
-        assert!(shown.ends_with("collage.jpg"), "{shown}");
-        assert!(shown.chars().count() <= 64, "{shown}");
-        assert_eq!(format_path(Path::new("a.jpg")), "a.jpg");
     }
 
     /// The border must sit under the cursor, not half a gutter away from it.

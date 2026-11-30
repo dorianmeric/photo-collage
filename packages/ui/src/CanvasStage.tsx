@@ -1,0 +1,981 @@
+/**
+ * The canvas: paints the page and owns every pointer gesture.
+ *
+ * Painting is deliberately dumb — the engine hands over cell rectangles and source UV quads, and
+ * this component maps the quads onto the rectangles with an affine transform. That is the same
+ * mapping the exporter uses, so framing, zoom, pan and rotation look identical on screen and in the
+ * downloaded file.
+ *
+ * Gestures mirror the desktop editor:
+ *
+ * | where | what happens |
+ * | --- | --- |
+ * | hover a cell | four buttons appear: swap, zoom, move, rotate |
+ * | hover a border | it turns light blue; drag to re-flow the two sides |
+ * | hover the page edge | the sheet can be dragged into a free-form size |
+ * | click a photo, then another | swap them |
+ * | right-click a photo | reset framing / delete |
+ * | Delete / Backspace | delete the selected photo |
+ * | Escape | cancel the gesture in progress |
+ */
+
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+
+import {
+  affineFromTriangles,
+  borderColor,
+  canvasPoint,
+  clamp,
+  dividerAt,
+  dividerHitRect,
+  iconStripRect,
+  pageEdgeAt,
+  pageEdgeBand,
+  ratioForPointer,
+  slotAt,
+} from "./geometry";
+import { MoveIcon, RotateIcon, SwapIcon, ZoomIcon } from "./icons";
+import type { DividerView, Engine, PageEdge, Rect, SlotView, Snapshot } from "./types";
+
+/** Severity of a status-bar message. */
+export type StatusKind = "info" | "success" | "warning" | "error";
+
+/** One line of feedback for the status bar. */
+export interface Status {
+  kind: StatusKind;
+  text: string;
+  hint?: string;
+}
+
+/** What the pointer is over, when nothing is being dragged. */
+type Hover =
+  | { kind: "slot"; slot: number }
+  | { kind: "divider"; path: boolean[]; axis: "vertical" | "horizontal" }
+  | { kind: "edge"; edge: PageEdge }
+  | null;
+
+/**
+ * A gesture in progress.
+ *
+ * Divider and page drags are handled by the canvas (it holds pointer capture); icon gestures are
+ * driven by window listeners so the pointer may leave the button without ending the gesture.
+ */
+type Gesture =
+  | {
+      kind: "divider";
+      path: boolean[];
+      divider: DividerView;
+      originalRatio: number;
+    }
+  | {
+      kind: "page";
+      edge: PageEdge;
+      startWidth: number;
+      startHeight: number;
+      startFreeForm: boolean;
+      startClientX: number;
+      startClientY: number;
+      /** CSS pixels per millimetre, captured at drag start so the page does not chase itself. */
+      cssPerMmX: number;
+      cssPerMmY: number;
+      moved: boolean;
+    }
+  | { kind: "swap"; source: number; target: number | null }
+  | {
+      kind: "zoom";
+      slot: number;
+      startZoom: number;
+      startPan: [number, number];
+      startClientX: number;
+      startClientY: number;
+    }
+  | {
+      kind: "pan";
+      slot: number;
+      zoom: number;
+      startPan: [number, number];
+      startClientX: number;
+      startClientY: number;
+      slackCss: [number, number];
+    };
+
+/** Props for {@link CanvasStage}. */
+export interface CanvasStageProps {
+  engine: Engine;
+  snapshot: Snapshot;
+  selected: number | null;
+  /** True while photos load or an export renders; all gestures are refused. */
+  disabled: boolean;
+  /** True while files are dragged over the window (paints the green drop hint). */
+  dropping: boolean;
+  onSelect: (slot: number | null) => void;
+  onRefresh: () => void;
+  onStatus: (status: Status) => void;
+  onOpenPicker: () => void;
+}
+
+function samePath(a: boolean[], b: boolean[]): boolean {
+  return a.length === b.length && a.every((step, index) => step === b[index]);
+}
+
+/** True when two hover targets are the same, so pointer moves inside one cell stay free of renders. */
+function sameHover(a: Hover, b: Hover): boolean {
+  if (a === null || b === null) return a === b;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "slot" && b.kind === "slot") return a.slot === b.slot;
+  if (a.kind === "divider" && b.kind === "divider") {
+    return a.axis === b.axis && samePath(a.path, b.path);
+  }
+  if (a.kind === "edge" && b.kind === "edge") return a.edge === b.edge;
+  return false;
+}
+
+/** The photo a cell shows, including an uncommitted swap preview. */
+function previewPhoto(slot: SlotView, snapshot: Snapshot, gesture: Gesture | null): number {
+  if (gesture?.kind !== "swap" || gesture.target === null) return slot.photo;
+  if (slot.slot === gesture.source) {
+    return snapshot.slots[gesture.target]?.photo ?? slot.photo;
+  }
+  if (slot.slot === gesture.target) {
+    return snapshot.slots[gesture.source]?.photo ?? slot.photo;
+  }
+  return slot.photo;
+}
+
+/** The source UV quad for the photo a cell previews. */
+function quadFor(
+  engine: Engine,
+  slot: SlotView,
+  snapshot: Snapshot,
+  photoIndex: number,
+): [number, number][] {
+  if (photoIndex === slot.photo) return slot.quad;
+  const photo = snapshot.photos[photoIndex];
+  if (!photo) return slot.quad;
+  const slotAspect = slot.rect.w / Math.max(1, slot.rect.h);
+  return engine.cropQuad(
+    photo.aspect,
+    slotAspect,
+    slot.crop.zoom,
+    slot.crop.pan[0],
+    slot.crop.pan[1],
+    photo.rotation,
+  );
+}
+
+/** Width and height of a decoded preview, whatever `CanvasImageSource` flavour it is. */
+function sourceSize(image: CanvasImageSource): [number, number] {
+  if (image instanceof ImageBitmap) return [image.width, image.height];
+  if (image instanceof HTMLImageElement) {
+    return [image.naturalWidth, image.naturalHeight];
+  }
+  const sized = image as unknown as { width?: number; height?: number };
+  return [sized.width ?? 0, sized.height ?? 0];
+}
+
+export function CanvasStage(props: CanvasStageProps) {
+  const {
+    engine,
+    snapshot,
+    selected,
+    disabled,
+    dropping,
+    onSelect,
+    onRefresh,
+    onStatus,
+    onOpenPicker,
+  } = props;
+
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const pressedSlot = useRef<number | null>(null);
+
+  const [hover, setHover] = useState<Hover>(null);
+  const [gesture, setGesture] = useState<Gesture | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; slot: number } | null>(null);
+  const [frame, setFrame] = useState({ width: 0, height: 0 });
+
+  /** Update the hover target only when it actually changed (avoids repainting on every move). */
+  const updateHover = useCallback((next: Hover) => {
+    setHover((previous) => (sameHover(previous, next) ? previous : next));
+  }, []);
+
+  // The page is drawn at the largest size that fits the stage. The canvas itself has to be sized
+  // from the available frame: `max-width`/`max-height` alone never upscale a canvas, which used to
+  // leave the page at its backing-store size in the middle of a large window.
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return;
+    const measure = () =>
+      setFrame((previous) => {
+        const width = frame.clientWidth;
+        const height = frame.clientHeight;
+        return previous.width === width && previous.height === height
+          ? previous
+          : { width, height };
+      });
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(frame);
+    return () => observer.disconnect();
+  }, []);
+
+  const pageAspect = snapshot.canvas.width / Math.max(1, snapshot.canvas.height);
+  const fitted = useMemo(() => {
+    if (frame.width < 2 || frame.height < 2) return { width: 0, height: 0 };
+    let width = frame.width;
+    let height = width / pageAspect;
+    if (height > frame.height) {
+      height = frame.height;
+      width = height * pageAspect;
+    }
+    return {
+      width: Math.max(1, Math.floor(width)),
+      height: Math.max(1, Math.floor(height)),
+    };
+  }, [frame.width, frame.height, pageAspect]);
+
+  const scale = useMemo(
+    () => (fitted.width > 0 ? snapshot.canvas.width / fitted.width : 1),
+    [snapshot.canvas.width, fitted.width],
+  );
+
+  // ---------------------------------------------------------------- painting
+
+  const paint = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const cssWidth = canvas.clientWidth;
+    const cssHeight = canvas.clientHeight;
+    if (cssWidth < 2 || cssHeight < 2) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const backingWidth = Math.max(1, Math.round(cssWidth * dpr));
+    const backingHeight = Math.max(1, Math.round(cssHeight * dpr));
+    if (canvas.width !== backingWidth || canvas.height !== backingHeight) {
+      canvas.width = backingWidth;
+      canvas.height = backingHeight;
+    }
+
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    const sx = backingWidth / snapshot.canvas.width;
+    const sy = backingHeight / snapshot.canvas.height;
+
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = "high";
+    context.fillStyle = borderColor(snapshot.options.border);
+    context.fillRect(0, 0, backingWidth, backingHeight);
+
+    const swap = gesture?.kind === "swap" ? gesture : null;
+    for (const slot of snapshot.slots) {
+      const photoIndex = previewPhoto(slot, snapshot, swap);
+      const left = Math.round(slot.rect.x * sx);
+      const top = Math.round(slot.rect.y * sy);
+      const right = Math.round((slot.rect.x + slot.rect.w) * sx);
+      const bottom = Math.round((slot.rect.y + slot.rect.h) * sy);
+      const width = Math.max(1, right - left);
+      const height = Math.max(1, bottom - top);
+
+      context.save();
+      context.beginPath();
+      context.rect(left, top, width, height);
+      context.clip();
+
+      const image = engine.photoImage(photoIndex);
+      if (image) {
+        const [sourceWidth, sourceHeight] = sourceSize(image);
+        if (sourceWidth > 0 && sourceHeight > 0) {
+          const quad = quadFor(engine, slot, snapshot, photoIndex);
+          const source = quad.map(
+            ([u, v]) => [u * sourceWidth, v * sourceHeight] as [number, number],
+          );
+          const destination: [number, number][] = [
+            [left, top],
+            [right, top],
+            [right, bottom],
+            [left, bottom],
+          ];
+          const transform = affineFromTriangles(
+            source[0],
+            source[1],
+            source[3],
+            destination[0],
+            destination[1],
+            destination[3],
+          );
+          if (transform) {
+            context.setTransform(
+              transform.a,
+              transform.b,
+              transform.c,
+              transform.d,
+              transform.e,
+              transform.f,
+            );
+            context.drawImage(image, 0, 0);
+          }
+        }
+      }
+      context.restore();
+    }
+
+    // The cell a swap would drop onto, and the selected cell, get an outline.
+    const outline = (rect: Rect, colour: string, thickness: number) => {
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      context.lineWidth = Math.max(1, thickness);
+      context.strokeStyle = colour;
+      context.strokeRect(
+        rect.x * sx + context.lineWidth / 2,
+        rect.y * sy + context.lineWidth / 2,
+        rect.w * sx - context.lineWidth,
+        rect.h * sy - context.lineWidth,
+      );
+    };
+    if (swap && swap.target !== null) {
+      const target = snapshot.slots[swap.target];
+      if (target) outline(target.rect, "#50dc82", 3 * dpr);
+    }
+    if (selected !== null && !swap) {
+      const slot = snapshot.slots[selected];
+      if (slot) outline(slot.rect, "#00a8ff", 2 * dpr);
+    }
+
+    // Border highlight: the real gutter when it has thickness, otherwise the grab band.
+    const dividerTarget =
+      gesture?.kind === "divider"
+        ? gesture.divider
+        : hover?.kind === "divider"
+          ? snapshot.dividers.find((divider) => samePath(divider.path, hover.path))
+          : undefined;
+    if (dividerTarget) {
+      const strip = dividerTarget.strip;
+      const hasThickness = strip.w >= 1 && strip.h >= 1;
+      const band = hasThickness ? strip : dividerHitRect(dividerTarget, 5 * scale);
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      context.fillStyle = gesture?.kind === "divider" ? "#4696ff" : "#8cc8ff";
+      context.fillRect(
+        band.x * sx,
+        band.y * sy,
+        Math.max(1, band.w * sx),
+        Math.max(1, band.h * sy),
+      );
+    }
+
+    // Page-edge highlight.
+    const edgeTarget =
+      gesture?.kind === "page" ? gesture.edge : hover?.kind === "edge" ? hover.edge : null;
+    if (edgeTarget) {
+      const band = pageEdgeBand(edgeTarget, snapshot, 4 * scale);
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      context.fillStyle = gesture?.kind === "page" ? "#4696ff" : "#8cc8ff";
+      context.fillRect(
+        band.x * sx,
+        band.y * sy,
+        Math.max(1, band.w * sx),
+        Math.max(1, band.h * sy),
+      );
+    }
+  }, [
+    engine,
+    snapshot,
+    selected,
+    hover,
+    gesture,
+    scale,
+    fitted.width,
+    fitted.height,
+    engine.photosVersion,
+  ]);
+
+  useLayoutEffect(() => {
+    const frame = requestAnimationFrame(paint);
+    return () => cancelAnimationFrame(frame);
+  }, [paint]);
+
+  // ---------------------------------------------------------------- helpers
+
+  const point = useCallback(
+    (event: { clientX: number; clientY: number }) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return { x: 0, y: 0 };
+      return canvasPoint(event.clientX, event.clientY, canvas, snapshotRef.current);
+    },
+    [],
+  );
+
+  const capture = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Pointer capture is best effort: the drag is also tracked through window listeners below.
+    }
+  };
+
+  /** How much slack (in CSS px) a cell's framing has on each axis at its current zoom. */
+  const slackCss = useCallback(
+    (slot: SlotView): [number, number] => {
+      const photo = snapshot.photos[slot.photo];
+      if (!photo) return [0, 0];
+      const oriented = slot.rotation % 2 === 1 ? 1 / photo.aspect : photo.aspect;
+      const slotAspect = slot.rect.w / Math.max(1, slot.rect.h);
+      const fitU = oriented > slotAspect ? slotAspect / oriented : 1;
+      const fitV = oriented > slotAspect ? 1 : oriented / slotAspect;
+      const zoom = clamp(slot.crop.zoom, 1, 8);
+      const cssScale = 1 / scale;
+      return [
+        (1 - clamp(fitU / zoom, 0.01, 1)) * slot.rect.w * cssScale,
+        (1 - clamp(fitV / zoom, 0.01, 1)) * slot.rect.h * cssScale,
+      ];
+    },
+    [snapshot, scale],
+  );
+
+  // ---------------------------------------------------------------- divider + page drags
+
+  const updatePageDrag = useCallback(
+    (event: { clientX: number; clientY: number }, state: Extract<Gesture, { kind: "page" }>) => {
+      const dx = event.clientX - state.startClientX;
+      const dy = event.clientY - state.startClientY;
+      if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+
+      let width = state.startWidth;
+      let height = state.startHeight;
+      if (state.edge === "left") width = state.startWidth - dx / state.cssPerMmX;
+      if (state.edge === "right") width = state.startWidth + dx / state.cssPerMmX;
+      if (state.edge === "top") height = state.startHeight - dy / state.cssPerMmY;
+      if (state.edge === "bottom") height = state.startHeight + dy / state.cssPerMmY;
+
+      engine.setPageMm(width, height);
+      onRefresh();
+      setGesture({ ...state, moved: true });
+    },
+    [engine, onRefresh],
+  );
+
+  // Divider and page drags are tracked on the window, not the canvas: the pointer leaves the sheet
+  // as soon as the page grows or the border moves far, and pointer capture is not guaranteed in
+  // every browser/embedding.
+  useEffect(() => {
+    if (!gesture || (gesture.kind !== "divider" && gesture.kind !== "page")) return;
+    const active = gesture;
+
+    const onMove = (event: PointerEvent) => {
+      if (active.kind === "divider") {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const position = canvasPoint(
+          event.clientX,
+          event.clientY,
+          canvas,
+          snapshotRef.current,
+        );
+        engine.setDividerRatio(
+          active.path,
+          ratioForPointer(active.divider, snapshotRef.current.gutter_px, position.x, position.y),
+        );
+        onRefresh();
+        return;
+      }
+      updatePageDrag(event, active);
+    };
+
+    const onUp = () => {
+      setGesture(null);
+      if (active.kind === "divider") {
+        onStatus({
+          kind: "success",
+          text: "Border moved — the rest of the grid re-flowed to fit.",
+        });
+      } else if (active.moved) {
+        const page = engine.snapshot().page;
+        onStatus({
+          kind: "success",
+          text: `Page resized to ${page.width_mm.toFixed(0)} × ${page.height_mm.toFixed(0)} mm.`,
+          hint: "Use preset puts the paper back to the chosen format; the grid keeps its photos.",
+        });
+      }
+    };
+
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (active.kind === "divider") {
+        engine.setDividerRatio(active.path, active.originalRatio);
+      } else if (active.startFreeForm) {
+        engine.setPageMm(active.startWidth, active.startHeight);
+      } else {
+        engine.usePreset();
+      }
+      setGesture(null);
+      onRefresh();
+      onStatus({
+        kind: "info",
+        text: "Gesture cancelled — the collage was left as it was.",
+      });
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [gesture, engine, onRefresh, onStatus, updatePageDrag]);
+
+  const onPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (disabled || event.button !== 0) return;
+    const canvas = canvasRef.current;
+    const position = point(event);
+    const grab = 5 * scale;
+
+    const divider = dividerAt(snapshot, position.x, position.y, grab);
+    if (divider) {
+      event.preventDefault();
+      capture(event);
+      setGesture({
+        kind: "divider",
+        path: divider.path,
+        divider,
+        originalRatio: divider.ratio,
+      });
+      return;
+    }
+
+    const edge = pageEdgeAt(snapshot, position.x, position.y, 7 * scale);
+    if (edge) {
+      event.preventDefault();
+      capture(event);
+      const bounds = canvas?.getBoundingClientRect();
+      setGesture({
+        kind: "page",
+        edge,
+        startWidth: snapshot.page.width_mm,
+        startHeight: snapshot.page.height_mm,
+        startFreeForm: snapshot.page.free_form,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        cssPerMmX: Math.max(0.001, (bounds?.width ?? 1) / snapshot.page.width_mm),
+        cssPerMmY: Math.max(0.001, (bounds?.height ?? 1) / snapshot.page.height_mm),
+        moved: false,
+      });
+      return;
+    }
+
+    const slot = slotAt(snapshot, position.x, position.y);
+    pressedSlot.current = slot ? slot.slot : null;
+    setMenu(null);
+    if (!slot) onSelect(null);
+  };
+
+  const onPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (disabled) return;
+    // Drags are handled by the window listeners; this only updates hover feedback.
+    if (gesture) return;
+
+    const position = point(event);
+    const grab = 5 * scale;
+    const divider = dividerAt(snapshot, position.x, position.y, grab);
+    if (divider) {
+      updateHover({ kind: "divider", path: divider.path, axis: divider.axis });
+      return;
+    }
+    const edge = pageEdgeAt(snapshot, position.x, position.y, 7 * scale);
+    if (edge) {
+      updateHover({ kind: "edge", edge });
+      return;
+    }
+    const slot = slotAt(snapshot, position.x, position.y);
+    updateHover(slot ? { kind: "slot", slot: slot.slot } : null);
+  };
+
+  const onPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    // Divider/page releases are handled by the window listener above.
+    if (gesture) return;
+
+    const pressed = pressedSlot.current;
+    pressedSlot.current = null;
+    if (pressed === null) return;
+    const position = point(event);
+    const slot = slotAt(snapshot, position.x, position.y);
+    if (!slot || slot.slot !== pressed) {
+      onSelect(null);
+      return;
+    }
+    if (selected !== null && selected !== pressed) {
+      engine.swap(selected, pressed);
+      onSelect(null);
+      onRefresh();
+      onStatus({
+        kind: "success",
+        text: `Swapped cells ${selected + 1} and ${pressed + 1}.`,
+      });
+      return;
+    }
+    // Clicking the selected cell again clears the selection.
+    onSelect(selected === pressed ? null : pressed);
+  };
+
+  // ---------------------------------------------------------------- icon gestures
+
+  const beginIconGesture = (
+    event: ReactPointerEvent<HTMLButtonElement>,
+    slot: SlotView,
+    kind: "swap" | "zoom" | "pan",
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onSelect(slot.slot);
+    if (kind === "swap") {
+      setGesture({ kind: "swap", source: slot.slot, target: null });
+    } else if (kind === "zoom") {
+      setGesture({
+        kind: "zoom",
+        slot: slot.slot,
+        startZoom: slot.crop.zoom,
+        startPan: slot.crop.pan,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+      });
+    } else {
+      setGesture({
+        kind: "pan",
+        slot: slot.slot,
+        zoom: slot.crop.zoom,
+        startPan: slot.crop.pan,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        slackCss: slackCss(slot),
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (!gesture || gesture.kind === "divider" || gesture.kind === "page") return;
+
+    const onMove = (event: PointerEvent) => {
+      if (gesture.kind === "swap") {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const position = canvasPoint(event.clientX, event.clientY, canvas, snapshotRef.current);
+        const slot = slotAt(snapshotRef.current, position.x, position.y);
+        const target = slot && slot.slot !== gesture.source ? slot.slot : null;
+        if (target !== gesture.target) setGesture({ ...gesture, target });
+        return;
+      }
+      if (gesture.kind === "zoom") {
+        const travel =
+          (event.clientX - gesture.startClientX - (event.clientY - gesture.startClientY)) /
+          Math.SQRT2;
+        const zoom = gesture.startZoom * Math.pow(2, travel / 180);
+        engine.setCrop(gesture.slot, zoom, gesture.startPan[0], gesture.startPan[1]);
+        onRefresh();
+        return;
+      }
+      // Pan: drag the photo, which means moving the crop window the other way.
+      const dx = event.clientX - gesture.startClientX;
+      const dy = event.clientY - gesture.startClientY;
+      const [slackX, slackY] = gesture.slackCss;
+      const panX =
+        slackX > 1 ? clamp(gesture.startPan[0] - dx / slackX, 0, 1) : gesture.startPan[0];
+      const panY =
+        slackY > 1 ? clamp(gesture.startPan[1] - dy / slackY, 0, 1) : gesture.startPan[1];
+      engine.setCrop(gesture.slot, gesture.zoom, panX, panY);
+      onRefresh();
+    };
+
+    const onUp = () => {
+      if (gesture.kind === "swap") {
+        if (gesture.target !== null) {
+          engine.swap(gesture.source, gesture.target);
+          onRefresh();
+          onStatus({
+            kind: "success",
+            text: `Swapped cells ${gesture.source + 1} and ${gesture.target + 1}.`,
+          });
+        } else {
+          onStatus({
+            kind: "info",
+            text: "Drag cancelled — drop a photo onto a different photo to swap them.",
+          });
+        }
+      } else if (gesture.kind === "zoom") {
+        const crop = snapshotRef.current.slots[gesture.slot]?.crop;
+        onStatus({
+          kind: "success",
+          text: crop ? `Zoom ${crop.zoom.toFixed(2)}×.` : "Zoom applied.",
+        });
+      } else {
+        onStatus({ kind: "success", text: "Photo moved inside its frame." });
+      }
+      setGesture(null);
+    };
+
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setGesture(null);
+      onRefresh();
+      onStatus({ kind: "info", text: "Gesture cancelled." });
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [gesture, engine, onRefresh, onStatus]);
+
+  // ---------------------------------------------------------------- keyboard + menu
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (
+        (event.key === "Delete" || event.key === "Backspace") &&
+        selected !== null &&
+        snapshot.slots.length > 1
+      ) {
+        event.preventDefault();
+        engine.removeSlot(selected);
+        onSelect(null);
+        onRefresh();
+        onStatus({
+          kind: "success",
+          text: "Photo removed — its neighbour took the space.",
+        });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected, snapshot.slots.length, engine, onSelect, onRefresh, onStatus]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [menu]);
+
+  const onContextMenu = (event: ReactPointerEvent<HTMLCanvasElement> | React.MouseEvent) => {
+    event.preventDefault();
+    const position = point(event);
+    const slot = slotAt(snapshot, position.x, position.y);
+    if (!slot) {
+      setMenu(null);
+      return;
+    }
+    onSelect(slot.slot);
+    setMenu({ x: event.clientX, y: event.clientY, slot: slot.slot });
+  };
+
+  // ---------------------------------------------------------------- render
+
+  const hoveredSlot =
+    hover?.kind === "slot" ? snapshot.slots[hover.slot] ?? null : gesture?.kind === "swap"
+      ? snapshot.slots[gesture.source] ?? null
+      : null;
+
+  let stripStyle: CSSProperties | undefined;
+  if (hoveredSlot && !disabled) {
+    const bounds = canvasRef.current?.getBoundingClientRect();
+    if (bounds) {
+      const cssScale = bounds.width / snapshot.canvas.width;
+      const strip = iconStripRect(hoveredSlot.rect, snapshot.canvas, cssScale);
+      stripStyle = {
+        position: "fixed",
+        left: bounds.left + strip.x,
+        top: bounds.top + strip.y,
+        width: strip.w,
+        height: strip.h,
+      };
+    }
+  }
+
+  let cursor: string | undefined;
+  if (gesture?.kind === "divider") {
+    cursor = gesture.divider.axis === "vertical" ? "col-resize" : "row-resize";
+  } else if (gesture?.kind === "page") {
+    cursor =
+      gesture.edge === "left" || gesture.edge === "right" ? "col-resize" : "row-resize";
+  } else if (gesture) {
+    cursor = "grabbing";
+  } else if (hover?.kind === "divider") {
+    cursor = hover.axis === "vertical" ? "col-resize" : "row-resize";
+  } else if (hover?.kind === "edge") {
+    cursor = hover.edge === "left" || hover.edge === "right" ? "col-resize" : "row-resize";
+  }
+
+  const caption =
+    gesture?.kind === "zoom"
+      ? "Drag up or right to zoom in — down or left to zoom out"
+      : gesture?.kind === "pan"
+        ? "Drag to move the photo inside its frame"
+        : gesture?.kind === "swap"
+          ? "Drop on another photo to swap"
+          : hover?.kind === "divider"
+            ? "Drag to move this border"
+            : hover?.kind === "edge"
+              ? "Drag to resize the page"
+              : null;
+
+  return (
+    <div
+      className={`pc-stage ${dropping ? "pc-dropping" : ""}`}
+      // Leaving the whole stage hides the hover UI; moving onto the icon strip (a child of the
+      // stage, drawn above the canvas) must not, or the strip would flicker on and off forever.
+      onPointerLeave={() => {
+        if (!gesture) updateHover(null);
+      }}
+    >
+      <div className="pc-page" ref={frameRef}>
+        <canvas
+          ref={canvasRef}
+          className={`pc-canvas ${gesture ? "is-grabbing" : ""}`}
+          style={{
+            cursor,
+            width: fitted.width > 0 ? fitted.width : undefined,
+            height: fitted.height > 0 ? fitted.height : undefined,
+          }}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+          onContextMenu={onContextMenu}
+          aria-label="Collage page"
+          role="img"
+        />
+
+        {hoveredSlot && stripStyle && !menu && (
+          <div
+            className="pc-icon-strip"
+            style={stripStyle}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="pc-icon-btn"
+              title="Swap with another photo — press, drag onto another photo, release"
+              aria-label="Swap with another photo"
+              data-active={gesture?.kind === "swap"}
+              onPointerDown={(event) => beginIconGesture(event, hoveredSlot, "swap")}
+            >
+              <SwapIcon />
+            </button>
+            <button
+              type="button"
+              className="pc-icon-btn"
+              title="Zoom inside the frame — drag up or right to zoom in, down or left to zoom out"
+              aria-label="Zoom inside the frame"
+              data-active={gesture?.kind === "zoom"}
+              onPointerDown={(event) => beginIconGesture(event, hoveredSlot, "zoom")}
+            >
+              <ZoomIcon />
+            </button>
+            <button
+              type="button"
+              className="pc-icon-btn"
+              title="Move inside the frame"
+              aria-label="Move inside the frame"
+              data-active={gesture?.kind === "pan"}
+              onPointerDown={(event) => beginIconGesture(event, hoveredSlot, "pan")}
+            >
+              <MoveIcon />
+            </button>
+            <button
+              type="button"
+              className="pc-icon-btn"
+              title="Turn 90° clockwise — the angle stays with the photo"
+              aria-label="Turn 90 degrees clockwise"
+              onClick={() => {
+                engine.rotate(hoveredSlot.slot);
+                onRefresh();
+                onStatus({
+                  kind: "success",
+                  text: "Photo turned 90° clockwise — the angle stays with the photo.",
+                });
+              }}
+            >
+              <RotateIcon />
+            </button>
+            {caption && <span className="pc-caption">{caption}</span>}
+          </div>
+        )}
+
+        {snapshot.slots.length === 0 && (
+          <div className="pc-empty">
+            <h2>Drop images here</h2>
+            <p>
+              Add 6–12 photos and a grid appears immediately. Drop files or a folder onto the window
+              at any time to add more — nothing already placed is lost.
+            </p>
+            <button type="button" className="pc-btn pc-btn-primary" onClick={onOpenPicker}>
+              Select Photos
+            </button>
+          </div>
+        )}
+      </div>
+
+      {dropping && <div className="pc-drop-overlay">Drop to add these photos</div>}
+
+      {menu && (
+        <div className="pc-menu" style={{ left: menu.x, top: menu.y }}>
+          <button
+            type="button"
+            onClick={() => {
+              engine.resetCrop(menu.slot);
+              setMenu(null);
+              onRefresh();
+              onStatus({ kind: "info", text: "Zoom and pan reset to centred." });
+            }}
+          >
+            Reset zoom &amp; pan
+          </button>
+          <button
+            type="button"
+            className="is-danger"
+            disabled={snapshot.slots.length <= 1}
+            onClick={() => {
+              engine.removeSlot(menu.slot);
+              setMenu(null);
+              onSelect(null);
+              onRefresh();
+              onStatus({
+                kind: "success",
+                text: "Photo removed — its neighbour took the space.",
+              });
+            }}
+          >
+            Delete photo
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,20 +1,18 @@
 //! Command-line interface: `clap` definitions, validation and the runtime configuration.
 //!
-//! The GUI and the headless exporter share the same [`Config`]; the only difference is
-//! [`Config::headless`]. Everything a user can set from the terminal is also reachable in the GUI
-//! toolbar, so the CLI is a convenience for scripting, not a second code path.
+//! This binary is the headless exporter, so it always renders: `--export` is accepted for
+//! compatibility with older scripts but no longer changes anything. The settings it validates are
+//! the shared [`CollageOptions`], so the API and the desktop editor accept exactly the same ranges.
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
 
-use crate::grid::{self, MAX_DPI, MIN_DPI, Orientation, PageFormat, PageSize};
-use crate::logging;
-use crate::render::PageBorder;
-
-/// Photos fewer than this look sparse; more than the upper bound makes slivers. Used for the
-/// "that might not look great" warnings only — any non-zero count is technically supported.
-const COMFORTABLE_PHOTO_RANGE: std::ops::RangeInclusive<usize> = 6..=12;
+use collage_core::layout::{MAX_DPI, MIN_DPI, Orientation, PageFormat};
+use collage_core::options::{CollageOptions, OptionsError};
+use collage_core::render::{OutputFormat, PageBorder};
+use collage_utils::paths::default_export_name;
 
 /// Paper orientation as a CLI value (`portrait` / `landscape`).
 ///
@@ -91,32 +89,30 @@ impl From<BorderArg> for PageBorder {
 /// Long help shown after `--help`'s option list.
 const EXAMPLES: &str = "\
 Examples:
-  # Open the editor with a folder of holiday photos (any shell glob works)
-  photo-collage ~/Pictures/rome/*.jpg
-
-  # Render straight to a file without opening a window -v prints what happens
-  photo-collage -v --export -o rome-collage.jpg ~/Pictures/rome/*.jpg
+  # Render a folder of holiday photos to a JPEG (-v prints what happens)
+  photo-collage-cli -v -o rome-collage.jpg ~/Pictures/rome/*.jpg
 
   # Reproduce a layout you liked, on a different page
-  photo-collage --seed 4212 --format letter -O landscape --margin-mm 6 ~/Pictures/rome/*.jpg
+  photo-collage-cli --seed 4212 --format letter -O landscape --margin-mm 6 -o letter.jpg ~/Pictures/rome/*.jpg
 
   # Square post, or a 16:9 screen background: same engine
-  photo-collage --seed 4212 --format square ~/Pictures/rome/*.jpg
-  photo-collage --seed 4212 --format 16x9 -O landscape ~/Pictures/rome/*.jpg
+  photo-collage-cli --seed 4212 --format square -o square.jpg ~/Pictures/rome/*.jpg
+  photo-collage-cli --seed 4212 --format 16x9 -O landscape -o wide.jpg ~/Pictures/rome/*.jpg
 
   # Panoramic screens: 21:9 and 32:9
-  photo-collage --seed 4212 --format 21x9 -O landscape -o ultrawide.jpg ~/Pictures/rome/*.jpg
-  photo-collage --seed 4212 --format 32x9 -O landscape -o superwide.jpg ~/Pictures/rome/*.jpg
+  photo-collage-cli --format 21x9 -O landscape -o ultrawide.jpg ~/Pictures/rome/*.jpg
+  photo-collage-cli --format 32x9 -O landscape -o superwide.jpg ~/Pictures/rome/*.jpg
 
   # Same grid, but rendered at high resolution for a large print
-  photo-collage -v --export --dpi 600 -o big.png ~/Pictures/rome/*.jpg
+  photo-collage-cli -v --dpi 600 -o big.png ~/Pictures/rome/*.jpg
 
 Tips:
   * The layout is random; -v prints the seed so you can reproduce it with --seed.
   * Formats: a4 (210×297 mm), letter (8.5×11 in), square (210 mm), and the screen ratios
     4x3, 16x9, 21x9 and 32x9 (all 297 mm on the long edge). -O landscape turns any of them
     on their side.
-  * Supported formats: jpg, jpeg, png, webp, tif, tiff (RAW files are not supported).
+  * Supported input formats: jpg, jpeg, png, webp, tif, tiff (RAW files are not supported).
+  * Output formats: .jpg (print quality, DPI tag), .png (lossless), .avif (smallest).
   * Exit codes: 0 success, 1 export/runtime failure, 2 bad command line.";
 
 /// Parsed command line.
@@ -128,38 +124,38 @@ Tips:
 /// ```
 #[derive(Debug, Parser)]
 #[command(
-    name = "photo-collage",
+    name = "photo-collage-cli",
     version,
-    about = "Turn a handful of photos into a print-ready collage",
-    long_about = "Turn a handful of photos into a print-ready collage.\n\n\
+    about = "Turn a handful of photos into a print-ready collage (headless exporter)",
+    long_about = "Turn a handful of photos into a print-ready collage, without opening a window.\n\n\
                   Photos are cut into a randomised, deliberately lopsided grid (a quarter of them \
                   get the bigger cells), cropped rather than stretched, and rendered at true print \
                   resolution onto A4, US Letter, square or 4:3 / 16:9 / 21:9 / 32:9 pages — portrait \
                   or landscape, with white or black borders.\n\n\
-                  Run without --export to arrange the layout in a window: drop photos or folders onto \
-                  it, hover a photo for its swap / zoom / move buttons, drag a border to resize, and \
-                  press Delete to drop a photo. Export… asks where to write.",
+                  This binary always renders and exits. To arrange a layout by hand in a window, run \
+                  the separate `photo-collage` desktop app; for a browser or HTTP service, use the \
+                  web build or `collage-api`.",
     after_help = EXAMPLES,
     next_line_help = false
 )]
 pub struct Args {
-    /// Photo files to open in the editor (jpg, jpeg, png, webp, tif, tiff).
+    /// Photo files to render (jpg, jpeg, png, webp, tif, tiff).
     ///
     /// Shell globs are fine: the shell expands them before the app sees them.
     #[arg(value_name = "PHOTOS", value_hint = clap::ValueHint::FilePath)]
     pub photos: Vec<PathBuf>,
 
-    /// Where to write the collage when exporting.
+    /// Where to write the collage.
     ///
-    /// With `--export` this is the output file. Without it, the path pre-fills the GUI's export
-    /// dialog (folder and name), so repeat exports start where you left off.
+    /// Defaults to `collage-<timestamp>.jpg` in the current directory. The extension picks the
+    /// encoder: `.jpg`/`.jpeg`, `.png` or `.avif`.
     #[arg(short, long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub output: Option<PathBuf>,
 
     /// Render and save immediately instead of opening a window.
     ///
-    /// Requires at least one photo. Uses --output when given, otherwise writes
-    /// collage-<timestamp>.jpg into the current directory.
+    /// Accepted for compatibility with older scripts: this binary is the headless exporter, so it
+    /// always renders and exits. The desktop editor is the separate `photo-collage` binary.
     #[arg(long)]
     pub export: bool,
 
@@ -212,63 +208,41 @@ pub struct Args {
     pub quiet: bool,
 }
 
-/// Validated, defaulted runtime configuration shared by both front-ends.
+/// Validated, defaulted runtime configuration for a scripted export.
+///
+/// The page and quality settings are the shared [`CollageOptions`] (reachable through `Deref`, so
+/// `config.dpi` and `config.canvas_px()` behave as they always did). This struct only adds the two
+/// things a command-line run has that the engine does not: the photos and the destination file.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Photos to load at start-up (already checked to exist).
+    /// Photos to render (already checked to exist).
     pub photos: Vec<PathBuf>,
-    /// Export target; `Some` in headless mode, optional in the GUI.
-    pub output: Option<PathBuf>,
-    /// `true` when `--export` was passed: render and exit, no window.
-    pub headless: bool,
-    /// Page format (A4, US Letter, Square, or a 4:3 / 16:9 / 21:9 / 32:9 screen ratio).
-    pub format: PageFormat,
-    /// Border colour of the page (white or black).
-    pub border: PageBorder,
-    /// Portrait or landscape.
-    pub orientation: Orientation,
-    /// Page margin, millimetres.
-    pub margin_mm: f32,
-    /// Gap between cells, millimetres.
-    pub gap_mm: f32,
-    /// Print resolution.
-    pub dpi: u32,
-    /// Layout seed (`None` = pick a random one and log it).
-    pub seed: Option<u64>,
+    /// Where the collage will be written (always resolved, never `None`).
+    pub output: PathBuf,
+    /// Page format, border, margins, PPI and seed.
+    pub options: CollageOptions,
+}
+
+impl Deref for Config {
+    type Target = CollageOptions;
+
+    fn deref(&self) -> &Self::Target {
+        &self.options
+    }
 }
 
 impl Config {
-    /// The page this configuration describes.
-    pub fn page(&self) -> PageSize {
-        PageSize::new(self.format, self.orientation)
-    }
-
-    /// Export canvas size in pixels for the configured page and DPI.
-    pub fn canvas_px(&self) -> (u32, u32) {
-        self.page().canvas_px(self.dpi)
-    }
-
-    /// Page margin in pixels at the configured DPI.
-    pub fn margin_px(&self) -> u32 {
-        grid::mm_to_px(self.margin_mm, self.dpi)
-    }
-
-    /// Gap between cells in pixels at the configured DPI.
-    pub fn gutter_px(&self) -> u32 {
-        grid::mm_to_px(self.gap_mm, self.dpi)
-    }
-
     /// Turn parsed arguments into a validated [`Config`].
     ///
     /// # What it does
-    /// Resolves the defaults that depend on other options (headless output name, missing
-    /// extension), then checks the things `clap` cannot: that the photos exist, that the
-    /// destination folder is writable-looking, and that the margin leaves a printable area.
+    /// Resolves the defaults that depend on other options (the output name and its extension), then
+    /// checks the things `clap` cannot: that the photos exist, that the destination folder is there,
+    /// and that the page still has a printable area with this margin.
     ///
     /// # How to use
     /// ```ignore
     /// match Config::try_from_args(&Args::parse()) {
-    ///     Ok(config) => run(config),
+    ///     Ok(config) => run(&config),
     ///     Err(err) => { err.report(); std::process::exit(2); }
     /// }
     /// ```
@@ -288,116 +262,70 @@ impl Config {
             }
         }
 
-        // 2. Headless mode needs photos and a destination.
+        // 2. Resolve the destination: --output, or a timestamped name in the current directory.
         let mut output = args.output.clone();
-        if args.export {
-            if args.photos.is_empty() {
-                return Err(CliError::new("--export needs photos to work with")
-                    .with_hint("for example: photo-collage --export -o collage.jpg *.jpg"));
-            }
-            if output.is_none() {
-                let name = format!("collage-{}.jpg", logging::utc_compact_timestamp());
-                log::info!("no --output given, writing {name} in the current directory");
-                output = Some(PathBuf::from(name));
-            }
+        if output.is_none() {
+            let name = default_export_name("collage", "jpg");
+            log::info!("no --output given, writing {name} in the current directory");
+            output = Some(PathBuf::from(name));
         }
 
         // 3. Normalise the output path: reject a directory, add a .jpg extension if the user
         //    omitted one, and make sure we will not write into a folder that does not exist.
-        if let Some(path) = &output {
-            if path.is_dir() {
-                return Err(CliError::new(format!(
-                    "--output is a folder, not a file: {}",
-                    path.display()
-                ))
-                .with_hint("add a filename, for example --output collage.jpg"));
-            }
-            let path = ensure_image_extension(path)?;
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-                && !parent.is_dir()
-            {
-                return Err(CliError::new(format!(
-                    "the folder for --output does not exist: {}",
-                    parent.display()
-                ))
-                .with_hint("create it first, or point --output at an existing folder"));
-            }
-            output = Some(path);
-        }
-
-        // 4. The margin must leave a usable printable area on the *short* side of the sheet.
-        let page = PageSize::new(args.format.into(), args.orientation.into());
-        let short_side = page.short_side_mm();
-        if args.margin_mm * 2.0 >= short_side {
+        let path = output.expect("an output path is always resolved above");
+        if path.is_dir() {
             return Err(CliError::new(format!(
-                "--margin-mm {} leaves no printable area on the {:.0} mm side of a {} page",
-                args.margin_mm,
-                short_side,
-                page.format.label()
+                "--output is a folder, not a file: {}",
+                path.display()
             ))
-            .with_hint(format!(
-                "use a margin below {:.0} mm (default is 4)",
-                short_side / 2.0 - 1.0
-            )));
+            .with_hint("add a filename, for example --output collage.jpg"));
+        }
+        let path = ensure_image_extension(&path)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.is_dir()
+        {
+            return Err(CliError::new(format!(
+                "the folder for --output does not exist: {}",
+                parent.display()
+            ))
+            .with_hint("create it first, or point --output at an existing folder"));
         }
 
-        Ok(Self {
-            photos: args.photos.clone(),
-            output,
-            headless: args.export,
+        // 4. The shared options carry every page and quality setting, including the checks that
+        //    depend on the page geometry (the margin must leave a printable area).
+        let options = CollageOptions {
             format: args.format.into(),
-            border: args.border.into(),
             orientation: args.orientation.into(),
+            border: args.border.into(),
             margin_mm: args.margin_mm,
             gap_mm: args.gap_mm,
             dpi: args.dpi,
             seed: args.seed,
+            page_mm: None,
+        };
+        options.validate().map_err(CliError::from)?;
+
+        Ok(Self {
+            photos: args.photos.clone(),
+            output: path,
+            options,
         })
     }
 
-    /// Non-fatal advisories to print at start-up.
-    ///
-    /// # What it does
-    /// Warns about photo counts outside the range the grid generator is tuned for, and reminds the
-    /// user that `--output` alone does not save anything.
-    ///
-    /// # Output
-    /// Zero or more sentences, each suitable for `log::warn!`.
+    /// Non-fatal advisories to print at start-up (the shared "outside the comfortable range",
+    /// "thin printable strip" and "high PPI" messages).
     pub fn warnings(&self) -> Vec<String> {
-        let mut warnings = Vec::new();
-        let count = self.photos.len();
-        if count > 0 && !COMFORTABLE_PHOTO_RANGE.contains(&count) {
-            warnings.push(format!(
-                "{count} photos is outside the recommended {}–{} range; the grid may look cramped or sparse",
-                COMFORTABLE_PHOTO_RANGE.start(),
-                COMFORTABLE_PHOTO_RANGE.end()
-            ));
+        self.options.warnings(self.photos.len())
+    }
+}
+
+impl From<OptionsError> for CliError {
+    fn from(error: OptionsError) -> Self {
+        Self {
+            message: error.message,
+            hints: error.hints,
         }
-        if !self.headless && self.output.is_some() {
-            warnings.push(
-                "given --output without --export: the path is preset in the GUI, nothing is written yet"
-                    .to_string(),
-            );
-        }
-        // A margin that technically fits can still leave a band so thin that every cell collapses
-        // to a few pixels (the splitter clamps cells to 1 px rather than failing).
-        let printable_mm = self.page().short_side_mm() - 2.0 * self.margin_mm;
-        if printable_mm < 40.0 {
-            warnings.push(format!(
-                "only {printable_mm:.0} mm of printable height left; the collage will look like a thin strip (lower --margin-mm or --gap-mm)"
-            ));
-        }
-        // High resolutions are legitimate, just slow and memory hungry — say so up front.
-        let (width, height) = self.canvas_px();
-        if self.dpi > 600 {
-            let megabytes = (width as f64 * height as f64 * 3.0) / (1024.0 * 1024.0);
-            warnings.push(format!(
-                "{} dpi means a {width}×{height} px page (~{megabytes:.0} MB in memory, slower export); 300 dpi is print quality",
-                self.dpi
-            ));
-        }
-        warnings
     }
 }
 
@@ -448,14 +376,14 @@ impl CliError {
         for hint in &self.hints {
             eprintln!("  hint: {hint}");
         }
-        eprintln!("  hint: run `photo-collage --help` for usage");
+        eprintln!("  hint: run `photo-collage-cli --help` for usage");
     }
 }
 
 /// Ensure an output path ends in a format this app can actually write.
 ///
 /// # What it does
-/// Leaves `.jpg`/`.jpeg`/`.png` alone (case-insensitively), appends `.jpg` when there is no
+/// Leaves `.jpg`/`.jpeg`/`.png`/`.avif` alone (case-insensitively), appends `.jpg` when there is no
 /// extension, and rejects anything else with a hint.
 ///
 /// # Output
@@ -464,14 +392,13 @@ fn ensure_image_extension(path: &Path) -> Result<PathBuf, CliError> {
     match path.extension().and_then(|extension| extension.to_str()) {
         None => Ok(path.with_extension("jpg")),
         Some(extension) => {
-            let lower = extension.to_ascii_lowercase();
-            if matches!(lower.as_str(), "jpg" | "jpeg" | "png") {
+            if OutputFormat::from_extension(extension).is_some() {
                 Ok(path.to_path_buf())
             } else {
                 Err(
                     CliError::new(format!("cannot write .{extension} files with --output"))
                         .with_hint(
-                            "use a .jpg (print quality, smaller) or .png (lossless) filename",
+                            "use a .jpg (print quality, smaller), .png (lossless) or .avif filename",
                         ),
                 )
             }
@@ -539,16 +466,11 @@ mod tests {
         assert_eq!(config.gap_mm, 4.0);
         assert_eq!(config.dpi, 300);
         assert_eq!(config.canvas_px(), (2480, 3508));
-        assert!(!config.headless);
-        assert!(config.output.is_none());
-    }
-
-    /// `--export` without photos must fail with a hint instead of starting a GUI.
-    #[test]
-    fn export_without_photos_is_rejected() {
-        let error = Config::try_from_args(&parse(&["app", "--export"])).unwrap_err();
-        assert!(error.message.contains("needs photos"));
-        assert!(!error.hints.is_empty());
+        assert!(
+            config.output.to_string_lossy().ends_with(".jpg"),
+            "{:?}",
+            config.output
+        );
     }
 
     /// A missing output folder must be caught before the user waits for a 12-photo render.
@@ -588,7 +510,7 @@ mod tests {
             photo.to_str().unwrap(),
         ]))
         .unwrap();
-        assert_eq!(config.output.unwrap().extension().unwrap(), "jpg");
+        assert_eq!(config.output.extension().unwrap(), "jpg");
         let _ = std::fs::remove_file(&photo);
     }
 

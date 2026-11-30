@@ -1,0 +1,25 @@
+[package]
+name = "collage-gui"
+description = "PhotoCollage desktop editor (eframe/egui) - turn photos into a print-ready collage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+# The desktop binary keeps its historical name so releases, shortcuts and installers built by
+# existing users keep working.
+[[bin]]
+name = "photo-collage"
+path = "src/main.rs"
+
+[dependencies]
+collage-core.workspace = true
+collage-utils.workspace = true
+eframe.workspace = true
+egui_extras.workspace = true
+rfd.workspace = true
+image.workspace = true
+log.workspace = true
+rayon.workspace = true

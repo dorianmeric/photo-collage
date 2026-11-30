@@ -1,0 +1,19 @@
+[package]
+name = "collage-cli"
+description = "Headless PhotoCollage exporter: render a collage from the command line"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "photo-collage-cli"
+path = "src/main.rs"
+
+[dependencies]
+collage-core.workspace = true
+collage-utils.workspace = true
+clap.workspace = true
+log.workspace = true
