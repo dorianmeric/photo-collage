@@ -1,28 +1,52 @@
-[package]
-name = "photo-collage"
-version = "0.3.0"
+[workspace]
+resolver = "2"
+members = [
+    "packages/core",
+    "packages/utils",
+    "apps/gui",
+    "apps/cli",
+    "apps/api",
+    "apps/web/web-wasm",
+]
+
+[workspace.package]
+version = "0.4.0"
 edition = "2024"
-description = "Free, open-source photo collage maker: turn 6-12 photos into a print-ready collage, photo grid or mood board"
+rust-version = "1.88"
 license = "MIT"
-readme = "README.md"
 repository = "https://github.com/dorianmeric/photo-collage"
 homepage = "https://github.com/dorianmeric/photo-collage"
-keywords = ["collage", "photo", "photomontage", "print", "moodboard"]
-categories = ["graphics", "multimedia::images"]
 
+[workspace.dependencies]
+# The collage engine
+image = { version = "0.25.10", features = ["avif"] }
+log = { version = "0.4", features = ["std"] }
+rand = "0.10.4"
+rayon = "1.12.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+futures-util = "0.3"
 
-[dependencies]
+# Native front-ends
 clap = { version = "4.6", features = ["derive", "cargo"] }
 eframe = "0.37.0"
 egui_extras = { version = "0.37", features = ["svg"] }
-# `avif` pulls in `ravif` (pure-Rust AV1) so the exporter can write .avif as well as
-# JPEG and PNG. Decoding AVIF input photos would need the `avif-native` feature and a C
-# decoder, which we deliberately do not pull in.
-image = { version = "0.25.10", features = ["avif"] }
-log = "0.4"
-rand = "0.10.4"
-rayon = "1.12.0"
 rfd = "0.18.0"
+
+# Server
+actix-web = "4.12"
+actix-multipart = "0.7"
+actix-cors = "0.7"
+actix-files = "0.6"
+
+# Browser
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+
+# Internal crates
+collage-core = { path = "packages/core" }
+collage-utils = { path = "packages/utils" }
 
 [profile.release]
 opt-level = 3

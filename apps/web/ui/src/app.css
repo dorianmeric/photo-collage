@@ -1,0 +1,41 @@
+/* Shell-only styles: the editor brings its own (packages/ui/src/editor.css). */
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: #1c1c1e;
+  color: #ececf1;
+  font: 14px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+.pc-shell-message {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+}
+
+.pc-shell-message h1 {
+  font-size: 22px;
+  margin: 0 0 4px;
+}
+
+.pc-shell-message p {
+  margin: 0;
+  max-width: 520px;
+  color: #9b9ba2;
+}
+
+.pc-shell-error h1 {
+  color: #f06e6e;
+}

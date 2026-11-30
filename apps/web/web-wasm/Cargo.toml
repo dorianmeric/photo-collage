@@ -1,0 +1,33 @@
+[package]
+name = "collage-web-wasm"
+description = "PhotoCollage browser engine: wasm-bindgen bindings around collage-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# The bundled wasm-opt predates the bulk-memory instructions rustc now emits, and it fails to
+# validate the module. The release build is already optimized by LLVM; skipping wasm-opt keeps the
+# pipeline working everywhere.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+
+[dependencies]
+# No rayon (single-threaded wasm) and no AVIF encoder (keeps the module small); JPEG and PNG are
+# enough for a download button, and the REST API covers AVIF for anyone who needs it.
+collage-core = { workspace = true, default-features = false }
+wasm-bindgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook.workspace = true
+
+[dev-dependencies]
+image.workspace = true

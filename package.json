@@ -1,0 +1,27 @@
+{
+  "name": "photo-collage",
+  "version": "0.4.0",
+  "private": true,
+  "description": "PhotoCollage — one collage engine, four front-ends (desktop, CLI, browser, REST API)",
+  "license": "MIT",
+  "workspaces": [
+    "packages/ui",
+    "apps/web/ui"
+  ],
+  "scripts": {
+    "build:wasm": "wasm-pack build apps/web/web-wasm --target web --release --out-dir ../ui/src/wasm --out-name collage_web_wasm",
+    "dev": "npm run build:wasm && npm run dev --workspace @photo-collage/web",
+    "build": "npm run build:wasm && npm run build --workspace @photo-collage/web",
+    "preview": "npm run preview --workspace @photo-collage/web",
+    "typecheck": "npm run typecheck --workspace @photo-collage/ui && npm run typecheck --workspace @photo-collage/web",
+    "test:rust": "cargo test --workspace"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "wasm-pack": "^0.13.1"
+  },
+  "allowScripts": {
+    "wasm-pack@0.13.1": true,
+    "esbuild@0.28.2": true
+  }
+}

@@ -1,7 +1,8 @@
 //! Page geometry: turns a page size plus a list of photo shapes into slot rectangles.
 //!
-//! The whole layout problem lives here so that both front-ends (the GUI in [`crate::app`] and the
-//! headless exporter in [`crate::main`]) produce exactly the same grid for the same seed.
+//! The whole layout problem lives here so that every front-end (the desktop editor, the headless
+//! command-line exporter, the REST API and the browser editor) produces exactly the same grid for
+//! the same seed.
 //!
 //! Three ideas do the heavy lifting:
 //!
@@ -18,6 +19,7 @@
 use rand::rngs::StdRng;
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand::{RngExt, SeedableRng};
+use serde::{Deserialize, Serialize};
 
 /// Sheet format: which shape of paper the collage is laid out for.
 ///
@@ -38,6 +40,25 @@ pub enum PageFormat {
 }
 
 impl PageFormat {
+    /// Parse the slug or a friendly alias (`a4`, `letter`, `us-letter`, `4:3`, `16x9`, …).
+    ///
+    /// # How to use
+    /// ```ignore
+    /// assert_eq!(PageFormat::from_slug("16:9"), Some(PageFormat::Wide16x9));
+    /// ```
+    pub fn from_slug(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "a4" => Some(Self::A4),
+            "letter" | "us-letter" | "usletter" => Some(Self::UsLetter),
+            "square" => Some(Self::Square),
+            "4x3" | "4:3" => Some(Self::Wide4x3),
+            "16x9" | "16:9" | "wide" => Some(Self::Wide16x9),
+            "21x9" | "21:9" => Some(Self::Wide21x9),
+            "32x9" | "32:9" => Some(Self::Wide32x9),
+            _ => None,
+        }
+    }
+
     /// Every format, in the order the GUI and the help text list them: the two print sizes first,
     /// then square, then the screen ratios from least to most panoramic.
     pub const ALL: [Self; 7] = [
@@ -109,6 +130,15 @@ pub enum Orientation {
 }
 
 impl Orientation {
+    /// Parse the slug (`portrait` / `landscape`, case-insensitive).
+    pub fn from_slug(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "portrait" => Some(Self::Portrait),
+            "landscape" => Some(Self::Landscape),
+            _ => None,
+        }
+    }
+
     /// Human-readable name, used in the GUI combo box, the status bar and the CLI help.
     pub fn label(self) -> &'static str {
         match self {
@@ -138,7 +168,7 @@ impl Orientation {
 }
 
 /// A concrete page: format plus orientation. This is what the canvas size is computed from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageSize {
     pub format: PageFormat,
     pub orientation: Orientation,
@@ -186,7 +216,8 @@ impl PageSize {
 }
 
 /// One edge of the sheet — the four handles that turn a preset page into a free-form one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PageEdge {
     Left,
     Right,
@@ -225,7 +256,8 @@ impl PageEdge {
 /// let wider = page.moved_edge(PageEdge::Right, 20.0);
 /// assert!(wider.is_free_form());
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Page {
     /// A named format in one of the two orientations.
     Standard(PageSize),
@@ -345,7 +377,7 @@ pub fn mm_to_px(mm: f32, dpi: u32) -> u32 {
 }
 
 /// One photo cell on the page, in canvas pixel coordinates (`x`/`y` = top-left corner).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slot {
     pub x: u32,
     pub y: u32,
@@ -378,7 +410,8 @@ impl Slot {
 }
 
 /// Which way a split divides its rectangle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Axis {
     /// Left | Right — the gutter is a vertical band.
     Vertical,
@@ -386,10 +419,20 @@ pub enum Axis {
     Horizontal,
 }
 
+impl Axis {
+    /// The JSON/API slug for this axis (`"vertical"` / `"horizontal"`).
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Vertical => "vertical",
+            Self::Horizontal => "horizontal",
+        }
+    }
+}
+
 /// One retained cut of the layout tree.
 ///
 /// `ratio` is the share of the *available* length (rectangle minus gutter) given to `first`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Split {
     pub axis: Axis,
     pub ratio: f32,
@@ -401,7 +444,8 @@ pub struct Split {
 ///
 /// The tree is what makes dividers draggable: [`Layout::reflow`] re-derives every rectangle from
 /// it, so changing one [`Split::ratio`] resizes exactly the two sides of that cut.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Node {
     /// A cell; `slot` is the index into [`Layout::slots`].
     Leaf { slot: usize },
@@ -414,7 +458,7 @@ pub enum Node {
 /// All rectangles are in canvas pixels. `path` locates the [`Split`] inside the tree
 /// (`false` = first child, `true` = second child), which is how the GUI keeps hold of "the same"
 /// divider across frames and across re-flows.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Divider {
     /// Location of the split in the tree.
     pub path: Vec<bool>,
@@ -441,7 +485,8 @@ pub struct Divider {
 /// rotation = rotation.cw();
 /// assert_eq!(rotation.degrees(), 90);
 /// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Rotation(u8);
 
 impl Rotation {
@@ -454,6 +499,17 @@ impl Rotation {
     /// The new rotation; four calls always return to [`Rotation::UPRIGHT`].
     pub fn cw(self) -> Self {
         Self((self.0 + 1) % 4)
+    }
+
+    /// Build a rotation from a quarter-turn count (any `u8`, wrapped to `0..=3`).
+    ///
+    /// # How to use
+    /// The API's `rotations` field and the browser's saved state send plain numbers:
+    /// ```ignore
+    /// assert_eq!(Rotation::from_quarter_turns(5), Rotation::UPRIGHT.cw());
+    /// ```
+    pub fn from_quarter_turns(turns: u8) -> Self {
+        Self(turns % 4)
     }
 
     /// The number of quarter turns, `0..=3` — what [`crate::render`] needs to swap the source axes.
@@ -482,7 +538,7 @@ impl Rotation {
 /// Framing is a property of the *cell*: swapping two photos keeps each cell's zoom and pan, so the
 /// collage does not jump around. Rotation is deliberately not here — see [`Rotation`], which travels
 /// with the photo instead.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Crop {
     /// 1.0 = fit, larger = zoomed in. Kept inside `1.0..=Crop::MAX_ZOOM`.
     pub zoom: f32,
@@ -522,7 +578,7 @@ impl Default for Crop {
 ///
 /// `assignment[slot] -> photo index` and `crop[slot] -> framing`. Both vectors have the same length
 /// as `slots`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
     pub slots: Vec<Slot>,
     pub assignment: Vec<usize>,
@@ -830,8 +886,25 @@ impl Layout {
 /// `(rng, seed)` — the generator and the seed actually used, which is what gets logged and
 /// shown in the GUI so a nice layout can be reproduced with `--seed`.
 pub fn make_rng(seed: Option<u64>) -> (StdRng, u64) {
-    let seed = seed.unwrap_or_else(|| rand::rng().random::<u64>());
+    let seed = seed.unwrap_or_else(fresh_seed);
     (StdRng::seed_from_u64(seed), seed)
+}
+
+/// A fresh seed from the operating system (desktop, CLI, server).
+#[cfg(not(target_arch = "wasm32"))]
+fn fresh_seed() -> u64 {
+    rand::rng().random::<u64>()
+}
+
+/// Browser fallback: `rand` has no OS entropy on `wasm32-unknown-unknown` (getrandom is disabled).
+/// The web front-end supplies seeds from `crypto.getRandomValues`; this keeps successive rerolls
+/// distinct when a caller does pass `None`.
+#[cfg(target_arch = "wasm32")]
+fn fresh_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let step = COUNTER.fetch_add(1, Ordering::Relaxed);
+    StdRng::seed_from_u64(0x5EED_CAFE ^ step).random::<u64>()
 }
 
 /// Turn a list of photo aspect ratios into a complete [`Layout`] for the given canvas.
@@ -1015,7 +1088,7 @@ fn split_rect(rect: Slot, axis: Axis, ratio: f32, gutter: u32) -> (Slot, Slot) {
 ///
 /// # How to use
 /// ```
-/// # use photo_collage_script::grid::{make_rng, split_bsp};
+/// # use collage_core::layout::{make_rng, split_bsp};
 /// let (mut rng, _) = make_rng(Some(42));
 /// let slots = split_bsp(0, 0, 1000, 1000, &[1.0, 1.0, 1.0], 10, &mut rng);
 /// assert_eq!(slots.len(), 3);

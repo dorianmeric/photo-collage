@@ -1,0 +1,33 @@
+[package]
+name = "collage-core"
+description = "The PhotoCollage engine: page geometry, cropping, compositing and encoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+
+# Native-only: the random seed fallback and the parallel renderer. Both are compiled out on
+# wasm32, where the browser supplies seeds and rendering runs sequentially.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rand.workspace = true
+rayon = { workspace = true, optional = true }
+
+# The browser has no OS entropy through `rand` (getrandom is not available on
+# wasm32-unknown-unknown); `std_rng` keeps `StdRng`/`SeedableRng` working with an explicit seed.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rand = { workspace = true, default-features = false, features = ["std", "std_rng"] }
+
+[features]
+default = ["parallel", "avif"]
+# Render tiles across all CPU cores. Off for wasm (no threads) and still correct when off.
+parallel = ["dep:rayon"]
+# AVIF output. Encoded by the pure-Rust `ravif` inside `image`; turn off for lighter wasm builds.
+avif = []

@@ -1,24 +1,28 @@
-//! Pixel work: decode, crop, resample and save.
+//! Pixel work: decode, crop, resample, composite and encode.
 //!
-//! Nothing in this module touches egui, so the headless exporter and the GUI export button run
-//! exactly the same pipeline. Every function returns `Result`/failure lists with a human-readable
-//! reason, and [`hints_for`] turns the common failure modes into actionable advice for the UI.
+//! Nothing in this module touches egui, a window or HTTP: the desktop editor, the CLI, the REST API
+//! and the browser all run this same code. Photos arrive through a [`PhotoSource`], so the renderer
+//! never assumes a path. Every function returns `Result`/failure lists with a human-readable reason,
+//! and [`hints_for`] turns the common failure modes into actionable advice for the UI.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use image::codecs::avif::AvifEncoder;
 use image::codecs::jpeg::{JpegEncoder, PixelDensity};
+use image::codecs::png::PngEncoder;
 use image::imageops::{FilterType, replace};
 use image::metadata::Orientation;
 use image::{
-    DynamicImage, ExtendedColorType, GenericImageView, ImageDecoder, ImageEncoder, ImageReader, Rgb,
-    RgbImage,
+    DynamicImage, ExtendedColorType, GenericImageView, ImageDecoder, ImageEncoder, ImageReader,
+    Rgb, RgbImage,
 };
-use rayon::prelude::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use serde::{Deserialize, Serialize};
 
-use crate::grid::{Crop, Layout, Rotation, Slot};
+#[cfg(feature = "avif")]
+use image::codecs::avif::AvifEncoder;
+
+use crate::layout::{Crop, Layout, Rotation, Slot};
+use crate::source::PhotoSource;
 
 /// Colour of the page behind the photos: what shows through the gutters and the margins.
 ///
@@ -53,6 +57,20 @@ impl PageBorder {
         }
     }
 
+    /// Parse the slug (`white` / `black`, case-insensitive).
+    ///
+    /// # How to use
+    /// ```ignore
+    /// assert_eq!(PageBorder::from_slug("BLACK"), Some(PageBorder::Black));
+    /// ```
+    pub fn from_slug(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "white" => Some(Self::White),
+            "black" => Some(Self::Black),
+            _ => None,
+        }
+    }
+
     /// The page colour as 8-bit RGB, ready for both the exporter and the preview.
     ///
     /// # How to use
@@ -72,42 +90,15 @@ impl PageBorder {
 /// Built with [`jobs_for`] so the renderer doesn't need to know anything about the layout type.
 #[derive(Clone, Debug)]
 pub struct TileJob {
-    /// Source file, re-read at full resolution when rendering (never the preview texture).
-    pub photo: PathBuf,
+    /// Index into the [`PhotoSource`], not a path: the same job list works for files, uploads and
+    /// browser-resident bytes.
+    pub photo: usize,
     /// Destination rectangle on the page, in canvas pixels.
     pub slot: Slot,
     /// Zoom + pan of the photo inside that cell.
     pub crop: Crop,
     /// How far the *photo* has been turned clockwise (it keeps this across layouts).
     pub rotation: Rotation,
-}
-
-/// A photo as the renderer needs it: the file on disk and how far it has been turned.
-///
-/// The GUI keeps one of these per loaded photo, which is what makes a rotation outlive the grid it
-/// was made in. [`From<PathBuf>`] gives an upright photo, which is what the headless `--export` path
-/// uses.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PhotoRef {
-    /// Source file on disk.
-    pub path: PathBuf,
-    /// Clockwise quarter turns applied to the photo before it is cropped.
-    pub rotation: Rotation,
-}
-
-impl From<PathBuf> for PhotoRef {
-    fn from(path: PathBuf) -> Self {
-        Self {
-            path,
-            rotation: Rotation::UPRIGHT,
-        }
-    }
-}
-
-impl From<&PathBuf> for PhotoRef {
-    fn from(path: &PathBuf) -> Self {
-        Self::from(path.clone())
-    }
 }
 
 /// Result of a full page render: the composited page plus one message per cell that failed.
@@ -123,19 +114,20 @@ pub struct RenderOutcome {
 /// Build the render jobs for a layout.
 ///
 /// # What it does
-/// Flattens `layout` + `photos` into a plain list of [`TileJob`]s: cell rectangle, source file, the
-/// cell's crop anchor and the photo's rotation.
+/// Flattens `layout` + the per-photo rotations into a plain list of [`TileJob`]s: cell rectangle,
+/// photo index, the cell's crop anchor and the photo's rotation. Rotation travels with the photo
+/// (its index), which is why it survives New Layout, page resizes and swaps.
 ///
 /// # How to use
 /// ```ignore
-/// let jobs = jobs_for(&layout, &photos);
-/// let outcome = render_collage(&jobs, (2480, 3508), |done, total| { /* progress */ });
+/// let jobs = jobs_for(&layout, &rotations);
+/// let outcome = render_collage(&jobs, &source, (2480, 3508), PageBorder::White, |done, total| { /* … */ });
 /// ```
 ///
 /// # Output
 /// One job per slot (empty when there are no photos, in which case nothing should be rendered).
-pub fn jobs_for(layout: &Layout, photos: &[PhotoRef]) -> Vec<TileJob> {
-    if photos.is_empty() {
+pub fn jobs_for(layout: &Layout, rotations: &[Rotation]) -> Vec<TileJob> {
+    if rotations.is_empty() {
         return Vec::new();
     }
     layout
@@ -143,13 +135,13 @@ pub fn jobs_for(layout: &Layout, photos: &[PhotoRef]) -> Vec<TileJob> {
         .iter()
         .enumerate()
         .map(|(slot_index, slot)| {
-            let photo = &photos[layout.photo_for_slot(slot_index) % photos.len()];
+            let photo = layout.photo_for_slot(slot_index) % rotations.len();
             let crop = layout.crop.get(slot_index).copied().unwrap_or_default();
             TileJob {
-                photo: photo.path.clone(),
+                photo,
                 slot: *slot,
                 crop,
-                rotation: photo.rotation,
+                rotation: rotations[photo],
             }
         })
         .collect()
@@ -391,66 +383,104 @@ fn rotate_image(image: DynamicImage, rotation: Rotation) -> DynamicImage {
     }
 }
 
-/// Crop and resample one source photo into its page cell.
+/// The rectangle of the *source* image that fills a cell, once rotation is applied.
 ///
 /// # What it does
-/// Re-reads the original file (so exports are never limited by preview resolution), converts the
-/// normalized crop bounds from [`compute_crop_uv`] into whole-pixel coordinates, crops, and
-/// Lanczos3-resamples to the exact cell size.
+/// Computes the crop window in the rotated ("display") orientation with [`compute_crop_uv`], then
+/// maps that window back onto the un-rotated source pixels. Cropping the source and rotating the
+/// (much smaller) crop afterwards produces the same pixels as rotating the whole photo first,
+/// without cloning a full-resolution buffer for every tile.
+///
+/// # How to use
+/// Internal helper for [`render_tile`].
+///
+/// # Output
+/// Normalised `(u0, v0, u1, v1)` bounds in the original image, always non-empty.
+fn source_crop_rect(
+    image_aspect: f32,
+    slot_aspect: f32,
+    crop: Crop,
+    rotation: Rotation,
+) -> (f32, f32, f32, f32) {
+    let turns = rotation.quarter_turns() % 4;
+    let (u0, v0, u1, v1) = compute_crop_uv(oriented_aspect(image_aspect, turns), slot_aspect, crop);
+    match turns {
+        // Upright: the window is already in source coordinates.
+        0 => (u0, v0, u1, v1),
+        // 90° clockwise: display (u, v) = source (v, 1 - u) — invert that.
+        1 => (v0, 1.0 - u1, v1, 1.0 - u0),
+        // 180°: both axes reversed.
+        2 => (1.0 - u1, 1.0 - v1, 1.0 - u0, 1.0 - v0),
+        // 270° clockwise: display (u, v) = source (1 - v, u) — invert that.
+        _ => (1.0 - v1, u0, 1.0 - v0, u1),
+    }
+}
+
+/// Crop, rotate and resample one source photo into its page cell.
+///
+/// # What it does
+/// Asks the [`PhotoSource`] for the original pixels (so exports are never limited by preview
+/// resolution), converts the normalised crop bounds from [`source_crop_rect`] into whole-pixel
+/// coordinates, crops, applies the photo's rotation, and Lanczos3-resamples to the exact cell size.
 ///
 /// # How to use
 /// Internal helper for [`render_collage`]; use [`render_collage`] unless you need a single tile.
 ///
 /// # Output
 /// `(x, y, tile)` — the cell's top-left corner in canvas pixels plus the finished tile — or a
-/// reason string when the file could not be read.
-fn render_tile(job: &TileJob) -> Result<(u32, u32, RgbImage), String> {
-    let image = rotate_image(load_oriented_image(&job.photo)?, job.rotation);
-    let (image_w, image_h) = image.dimensions();
-    let (u0, v0, u1, v1) = compute_crop_uv(
-        image_w as f32 / image_h.max(1) as f32,
-        job.slot.aspect(),
-        job.crop,
-    );
+/// reason string when the photo could not be read.
+fn render_tile<S: PhotoSource>(job: &TileJob, source: &S) -> Result<(u32, u32, RgbImage), String> {
+    source.with_image(job.photo, |image| {
+        let (image_w, image_h) = image.dimensions();
+        let (u0, v0, u1, v1) = source_crop_rect(
+            image_w as f32 / image_h.max(1) as f32,
+            job.slot.aspect(),
+            job.crop,
+            job.rotation,
+        );
 
-    // Pixel coordinates of the crop window. Every `min`/`max` here is there to keep the window
-    // inside the image: `crop_imm` panics (or silently pads) if asked for pixels that don't exist.
-    let crop_x = ((u0 * image_w as f32).round() as u32).min(image_w.saturating_sub(1));
-    let crop_y = ((v0 * image_h as f32).round() as u32).min(image_h.saturating_sub(1));
-    let crop_w = (((u1 - u0) * image_w as f32).round() as u32)
-        .max(1)
-        .min(image_w - crop_x);
-    let crop_h = (((v1 - v0) * image_h as f32).round() as u32)
-        .max(1)
-        .min(image_h - crop_y);
+        // Pixel coordinates of the crop window. Every `min`/`max` here is there to keep the window
+        // inside the image: `crop_imm` panics (or silently pads) if asked for pixels that don't exist.
+        let crop_x = ((u0 * image_w as f32).round() as u32).min(image_w.saturating_sub(1));
+        let crop_y = ((v0 * image_h as f32).round() as u32).min(image_h.saturating_sub(1));
+        let crop_w = (((u1 - u0) * image_w as f32).round() as u32)
+            .max(1)
+            .min(image_w - crop_x);
+        let crop_h = (((v1 - v0) * image_h as f32).round() as u32)
+            .max(1)
+            .min(image_h - crop_y);
 
-    let cropped = image.crop_imm(crop_x, crop_y, crop_w, crop_h);
-    let resized = cropped.resize_exact(job.slot.w.max(1), job.slot.h.max(1), FilterType::Lanczos3);
-    Ok((job.slot.x, job.slot.y, resized.to_rgb8()))
+        let cropped = image.crop_imm(crop_x, crop_y, crop_w, crop_h);
+        let rotated = rotate_image(cropped, job.rotation);
+        let resized =
+            rotated.resize_exact(job.slot.w.max(1), job.slot.h.max(1), FilterType::Lanczos3);
+        (job.slot.x, job.slot.y, resized.to_rgb8())
+    })
 }
 
-/// Render every tile in parallel and composite them onto the page.
+/// Render every tile and composite them onto the page.
 ///
 /// # What it does
-/// Runs [`render_tile`] across all CPU cores while reporting progress, then copies each finished
-/// tile into the canvas at its slot position. Tiles that fail are collected instead of aborting,
-/// so one unreadable photo can't destroy a 12-photo print. The page starts out as `border` — that
-/// is what shows through the gutters and around the photos.
+/// Runs [`render_tile`] across all CPU cores (when the `parallel` feature is on) while reporting
+/// progress, then copies each finished tile into the canvas at its slot position. Tiles that fail
+/// are collected instead of aborting, so one unreadable photo can't destroy a 12-photo print. The
+/// page starts out as `border` — that is what shows through the gutters and around the photos.
 ///
 /// # How to use
 /// ```ignore
-/// let outcome = render_collage(&jobs, (2480, 3508), PageBorder::White, |done, total| {
+/// let outcome = render_collage(&jobs, &source, (2480, 3508), PageBorder::White, |done, total| {
 ///     log::info!("rendered {done}/{total} tiles");
 /// });
 /// if !outcome.failures.is_empty() { log::warn!("{}", outcome.failures.join("; ")); }
-/// save_image(&outcome.canvas, out_path, 300)?;
+/// encode_image(&outcome.canvas, OutputFormat::Jpeg, 300)?;
 /// ```
 ///
 /// # Output
 /// [`RenderOutcome`] with the composited page and a (possibly empty) list of per-tile failures.
 /// `progress` is `Sync` so it can be called from worker threads; it may arrive out of order.
-pub fn render_collage(
+pub fn render_collage<S: PhotoSource>(
     jobs: &[TileJob],
+    source: &S,
     canvas: (u32, u32),
     border: PageBorder,
     progress: impl Fn(usize, usize) + Sync,
@@ -458,16 +488,21 @@ pub fn render_collage(
     let total = jobs.len();
     let done = AtomicUsize::new(0);
 
-    let tiles: Vec<Result<(u32, u32, RgbImage), String>> = jobs
-        .par_iter()
-        .map(|job| {
-            let result = render_tile(job);
-            // Progress is best-effort: relaxed ordering is enough for a UI counter.
-            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-            progress(finished, total);
-            result
-        })
-        .collect();
+    let render_one = |job: &TileJob| {
+        let result = render_tile(job, source);
+        // Progress is best-effort: relaxed ordering is enough for a UI counter.
+        let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+        progress(finished, total);
+        result
+    };
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    let tiles: Vec<Result<(u32, u32, RgbImage), String>> = {
+        use rayon::prelude::*;
+        jobs.par_iter().map(render_one).collect()
+    };
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    let tiles: Vec<Result<(u32, u32, RgbImage), String>> = jobs.iter().map(render_one).collect();
 
     // Solid page, not transparent: print shops expect an opaque sheet.
     let mut page = RgbImage::from_pixel(canvas.0.max(1), canvas.1.max(1), Rgb(border.rgb()));
@@ -478,7 +513,7 @@ pub fn render_collage(
             Err(reason) => failures.push(format!(
                 "cell {} ({}) {reason}",
                 index + 1,
-                jobs[index].photo.display()
+                source.describe(jobs[index].photo)
             )),
         }
     }
@@ -497,26 +532,132 @@ const JPEG_QUALITY: u8 = 95;
 /// AVIF is roughly ten times more efficient than JPEG, so 90 lands near a quality-95 JPEG in
 /// apparent sharpness while staying far smaller. It is still lossy — use `.png` when every pixel
 /// must survive.
+#[cfg(feature = "avif")]
 const AVIF_QUALITY: u8 = 90;
 
 /// AVIF encoder speed (1-10, 10 fastest). 6 keeps a 300 PPI A4 page to a few seconds on a
 /// desktop while still compressing well; the encoder is multithreaded.
+#[cfg(feature = "avif")]
 const AVIF_SPEED: u8 = 6;
+
+/// Image container the page is written as.
+///
+/// The same enum is parsed from a filename extension on the desktop, from the `output` form field
+/// in the API and from the browser's download choice, so all three write identical bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    /// JPEG — print quality, smallest of the lossy choices, carries the DPI tag.
+    Jpeg,
+    /// PNG — lossless, larger, for archiving or further editing.
+    Png,
+    /// AVIF — smallest by far, for sharing and web use.
+    Avif,
+}
+
+impl OutputFormat {
+    /// Every output format, in the order the UI and the API docs list them.
+    pub const ALL: [Self; 3] = [Self::Jpeg, Self::Png, Self::Avif];
+
+    /// Lowercase identifier used by the API field and the CLI help (`"jpeg"`).
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpeg",
+            Self::Png => "png",
+            Self::Avif => "avif",
+        }
+    }
+
+    /// Filename extension written with this format (`.`-less).
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+            Self::Avif => "avif",
+        }
+    }
+
+    /// MIME type of the encoded bytes, used as the `Content-Type` of an API response.
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+            Self::Avif => "image/avif",
+        }
+    }
+
+    /// Parse the API slug or a filename extension (`"jpg"` and `"jpeg"` both give JPEG).
+    pub fn from_slug(value: &str) -> Option<Self> {
+        match value
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "png" => Some(Self::Png),
+            "avif" => Some(Self::Avif),
+            _ => None,
+        }
+    }
+
+    /// Parse a filename extension (case-insensitive, `.`-less).
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        Self::from_slug(extension)
+    }
+
+    /// True when this build can actually write the format.
+    pub fn is_available(self) -> bool {
+        match self {
+            Self::Avif => cfg!(feature = "avif"),
+            Self::Jpeg | Self::Png => true,
+        }
+    }
+}
+
+/// Encode a finished page into memory.
+///
+/// # What it does
+/// Picks the encoder from `format`:
+///
+/// * `.png` — lossless, for archiving or further editing;
+/// * `.avif` — lossy AVIF at quality [`AVIF_QUALITY`], the smallest option by far;
+/// * JPEG — quality [`JPEG_QUALITY`] with the pixel density tagged, because only JPEG carries that
+///   tag (print shops lay the page out at the requested size from it).
+///
+/// # How to use
+/// ```ignore
+/// let bytes = encode_image(&page, OutputFormat::Jpeg, 300)?;
+/// std::fs::write("collage.jpg", &bytes)?;
+/// ```
+///
+/// # Output
+/// The encoded bytes, or a reason string for the UI/log.
+pub fn encode_image(image: &RgbImage, format: OutputFormat, dpi: u32) -> Result<Vec<u8>, String> {
+    match format {
+        OutputFormat::Png => {
+            let mut bytes = Vec::new();
+            PngEncoder::new(&mut bytes)
+                .write_image(
+                    image.as_raw(),
+                    image.width(),
+                    image.height(),
+                    ExtendedColorType::Rgb8,
+                )
+                .map_err(|err| format!("cannot write PNG ({err})"))?;
+            Ok(bytes)
+        }
+        OutputFormat::Avif => encode_avif(image),
+        OutputFormat::Jpeg => encode_jpeg(image, dpi),
+    }
+}
 
 /// Write the finished page to disk as JPEG, PNG or AVIF.
 ///
 /// # What it does
-/// Picks the encoder from the file extension:
-///
-/// * `.png` — lossless, for archiving or further editing;
-/// * `.avif` — lossy AVIF at quality [`AVIF_QUALITY`], the smallest option by far, for sharing
-///   and web use;
-/// * anything else — JPEG at quality [`JPEG_QUALITY`] with the pixel density tagged so printers
-///   lay it out at the requested size. Only JPEG carries that tag; PNG and AVIF are written without
-///   a DPI hint, so use JPEG when the print size matters.
-///
-/// The page is encoded into a sibling `<name>.part` file and renamed into place only after the
-/// encoder succeeds, so a failed export can never truncate a collage that was already there.
+/// Encodes in memory with [`encode_image`], writes a sibling `<name>.part` file, and renames it
+/// into place only after the encoder succeeded — so a failed export can never truncate a collage
+/// that was already there.
 ///
 /// # How to use
 /// ```ignore
@@ -527,50 +668,35 @@ const AVIF_SPEED: u8 = 6;
 /// # Output
 /// The number of bytes written, or a reason string for the UI/log.
 pub fn save_image(image: &RgbImage, path: &Path, dpi: u32) -> Result<u64, String> {
-    let extension = path
+    let format = path
         .extension()
         .and_then(|extension| extension.to_str())
-        .map(|extension| extension.to_ascii_lowercase())
-        .unwrap_or_default();
+        .and_then(OutputFormat::from_extension)
+        .unwrap_or(OutputFormat::Jpeg);
 
-    // Encode next to the destination (same filesystem, so the rename is atomic) and only then
-    // swap it in.
+    let bytes = encode_image(image, format, dpi)?;
     let temporary = temporary_sibling(path);
-    let encoded = match extension.as_str() {
-        "png" => image
-            .save_with_format(&temporary, image::ImageFormat::Png)
-            .map_err(|err| format!("cannot write PNG ({err})")),
-        "avif" => save_avif(image, &temporary),
-        _ => save_jpeg(image, &temporary, dpi),
-    };
 
-    if let Err(reason) = encoded {
-        // Don't leave a half-written file behind.
+    if let Err(err) = std::fs::write(&temporary, &bytes) {
         let _ = std::fs::remove_file(&temporary);
-        return Err(reason);
+        return Err(format!("cannot create file ({err})"));
     }
-
     if let Err(err) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(format!("cannot replace the destination file ({err})"));
     }
 
-    std::fs::metadata(path)
-        .map(|metadata| metadata.len())
-        .map_err(|err| format!("file was written but cannot be inspected ({err})"))
+    Ok(bytes.len() as u64)
 }
 
-/// Encode the page as AVIF into `path`.
+/// Encode the page as AVIF in memory.
 ///
 /// # What it does
-/// Runs the pure-Rust AV1 encoder from the [`image`] crate. The encoded bytes are built in memory
-/// first: [`AvifEncoder::write_image`] consumes the writer, so a buffered file handle could not be
-/// flushed or checked afterwards, and a few megabytes of scratch space is cheap insurance against
-/// a silently truncated AVIF.
-///
-/// # Output
-/// `Ok(())` once the file is on disk, or a reason string.
-fn save_avif(image: &RgbImage, path: &Path) -> Result<(), String> {
+/// Runs the pure-Rust AV1 encoder from the [`image`] crate. Bytes are built in memory rather than
+/// streamed to a file so the caller (a save, an HTTP response or a browser download) can decide
+/// what to do with them.
+#[cfg(feature = "avif")]
+fn encode_avif(image: &RgbImage) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     AvifEncoder::new_with_speed_quality(&mut bytes, AVIF_SPEED, AVIF_QUALITY)
         .write_image(
@@ -580,25 +706,27 @@ fn save_avif(image: &RgbImage, path: &Path) -> Result<(), String> {
             ExtendedColorType::Rgb8,
         )
         .map_err(|err| format!("cannot write AVIF ({err})"))?;
-    std::fs::write(path, &bytes).map_err(|err| format!("cannot write AVIF ({err})"))
+    Ok(bytes)
 }
 
-/// Encode the page as JPEG into `path`, tagging the pixel density.
-///
-/// # What it does
-/// Quality [`JPEG_QUALITY`], with the DPI written into the JFIF density fields so a print shop
-/// lays the page out at the requested physical size.
-///
-/// # Output
-/// `Ok(())` once the file is on disk, or a reason string.
-fn save_jpeg(image: &RgbImage, path: &Path, dpi: u32) -> Result<(), String> {
-    let file = File::create(path).map_err(|err| format!("cannot create file ({err})"))?;
-    let mut encoder = JpegEncoder::new_with_quality(file, JPEG_QUALITY);
-    // JPEG density tags are 16-bit; DPI is validated to <= 1200 by the CLI.
-    encoder.set_pixel_density(PixelDensity::dpi(dpi.min(u16::MAX as u32) as u16));
-    encoder
-        .encode_image(image)
-        .map_err(|err| format!("cannot write JPEG ({err})"))
+/// AVIF is compiled out when the `avif` feature is off (lighter wasm builds).
+#[cfg(not(feature = "avif"))]
+fn encode_avif(_image: &RgbImage) -> Result<Vec<u8>, String> {
+    Err("this build cannot write AVIF; use JPEG or PNG".to_string())
+}
+
+/// Encode the page as JPEG in memory, tagging the pixel density.
+fn encode_jpeg(image: &RgbImage, dpi: u32) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY);
+        // JPEG density tags are 16-bit; DPI is validated to <= 1200 by the options.
+        encoder.set_pixel_density(PixelDensity::dpi(dpi.min(u16::MAX as u32) as u16));
+        encoder
+            .encode_image(image)
+            .map_err(|err| format!("cannot write JPEG ({err})"))?;
+    }
+    Ok(bytes)
 }
 
 /// Build the temporary sibling path used by [`save_image`] (`collage.jpg` → `collage.jpg.part`).
@@ -660,6 +788,7 @@ pub fn hints_for(reason: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::FileSource;
 
     /// Cropping must never stretch: the returned window keeps the shorter axis whole.
     #[test]
@@ -741,8 +870,15 @@ mod tests {
             crop: vec![Crop::centred()],
             tree: None,
         };
-        let jobs = jobs_for(&layout, std::slice::from_ref(&PhotoRef::from(&source)));
-        let outcome = render_collage(&jobs, (300, 300), PageBorder::White, |_, _| {});
+        let jobs = jobs_for(&layout, &[Rotation::UPRIGHT]);
+        let paths = std::slice::from_ref(&source);
+        let outcome = render_collage(
+            &jobs,
+            &FileSource::new(paths),
+            (300, 300),
+            PageBorder::White,
+            |_, _| {},
+        );
 
         assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
         assert_eq!(outcome.canvas.dimensions(), (300, 300));
@@ -773,10 +909,17 @@ mod tests {
             crop: vec![Crop::centred()],
             tree: None,
         };
-        let jobs = jobs_for(&layout, std::slice::from_ref(&PhotoRef::from(&source)));
+        let jobs = jobs_for(&layout, &[Rotation::UPRIGHT]);
+        let paths = std::slice::from_ref(&source);
 
         for border in PageBorder::ALL {
-            let outcome = render_collage(&jobs, (200, 200), border, |_, _| {});
+            let outcome = render_collage(
+                &jobs,
+                &FileSource::new(paths),
+                (200, 200),
+                border,
+                |_, _| {},
+            );
             // Margin corner (outside every tile) holds exactly the chosen border colour...
             assert_eq!(
                 outcome.canvas.get_pixel(5, 5),
@@ -925,14 +1068,15 @@ mod tests {
             crop: vec![Crop::centred()],
             tree: None,
         };
-        let jobs = jobs_for(
-            &layout,
-            &[PhotoRef {
-                path: source.clone(),
-                rotation: Rotation::UPRIGHT.cw(),
-            }],
+        let jobs = jobs_for(&layout, &[Rotation::UPRIGHT.cw()]);
+        let paths = std::slice::from_ref(&source);
+        let outcome = render_collage(
+            &jobs,
+            &FileSource::new(paths),
+            (200, 200),
+            PageBorder::White,
+            |_, _| {},
         );
-        let outcome = render_collage(&jobs, (200, 200), PageBorder::White, |_, _| {});
         assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
 
         // 90° clockwise: red (top-left) moves to the top-right, blue to the top-left, etc.

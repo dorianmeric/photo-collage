@@ -19,12 +19,11 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 /// How many log lines to keep for the GUI. Enough for a full session, small enough to clone.
 const HISTORY_LIMIT: usize = 500;
 
-/// Target prefix of this crate's own log records. Anything else (eframe, wgpu, …) is filtered
-/// separately so `-vv` doesn't drown our messages in renderer noise.
-///
-/// Taken from Cargo rather than hard-coded, so renaming the package can't silently stop our own
-/// logging (log records use the crate name as their target).
-const CRATE_TARGET: &str = env!("CARGO_CRATE_NAME");
+/// Target prefixes that belong to this project. `log` records use the crate name as their target
+/// and the workspace is several crates (`collage_core`, `collage_gui`, `collage_api`, …), so all of
+/// them are matched. Anything else (eframe, wgpu, actix, …) is filtered separately so `-vv` doesn't
+/// drown our messages in third-party noise.
+const OWN_TARGET_PREFIXES: [&str; 2] = ["collage", "photo_collage"];
 
 /// One log line, cloned out of the buffer into the GUI.
 #[derive(Clone, Debug)]
@@ -107,7 +106,10 @@ struct MirrorLogger {
 impl MirrorLogger {
     /// Which filter applies to a record's target.
     fn filter_for(&self, target: &str) -> LevelFilter {
-        if target.starts_with(CRATE_TARGET) {
+        if OWN_TARGET_PREFIXES
+            .iter()
+            .any(|prefix| target.starts_with(prefix))
+        {
             self.crate_filter
         } else {
             self.other_filter
