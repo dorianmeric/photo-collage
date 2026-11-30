@@ -19,6 +19,8 @@ import type {
 
 /** Props for {@link Toolbar}. */
 export interface ToolbarProps {
+  /** App name shown in the top-left corner. */
+  appName: string;
   catalogue: Catalogue;
   snapshot: Snapshot;
   photoCount: number;
@@ -34,6 +36,19 @@ export interface ToolbarProps {
   onExport: () => void;
   onUsePreset: () => void;
   onToggleLog: () => void;
+}
+
+/** The app mark: four photos on an accent tile, matching the favicon. */
+function BrandMark() {
+  return (
+    <svg className="pc-brand-mark" viewBox="0 0 24 24" aria-hidden>
+      <rect x="1" y="1" width="22" height="22" rx="5" fill="#00a8ff" />
+      <rect x="5" y="5" width="7" height="8" rx="1" fill="#0c1317" />
+      <rect x="14" y="5" width="5" height="4" rx="1" fill="#0c1317" />
+      <rect x="14" y="11" width="5" height="8" rx="1" fill="#0c1317" />
+      <rect x="5" y="15" width="7" height="4" rx="1" fill="#0c1317" />
+    </svg>
+  );
 }
 
 /**
@@ -101,6 +116,7 @@ function NumberField(props: {
 
 export function Toolbar(props: ToolbarProps) {
   const {
+    appName,
     catalogue,
     snapshot,
     photoCount,
@@ -124,6 +140,11 @@ export function Toolbar(props: ToolbarProps) {
 
   return (
     <div className="pc-toolbar">
+      <div className="pc-brand" title={`${appName} — free photo collage maker`}>
+        <BrandMark />
+        <span className="pc-brand-name">{appName}</span>
+      </div>
+
       <div className="pc-row">
         <button type="button" className="pc-btn" onClick={onPickPhotos} disabled={busy}>
           Select Photos

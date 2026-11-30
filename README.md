@@ -269,8 +269,9 @@ npm run preview    # serve the built site locally
 The web editor has the same gestures as the desktop: drop photos or folders, New Layout, Shuffle,
 format / orientation / border / margin / gap / PPI, the four hover buttons, click-to-swap, Delete,
 border drags, page-edge drags into a free-form sheet, and Export (a direct download at the chosen
-PPI). Everything runs in the browser: the wasm module renders the page locally and nothing is
-uploaded.
+PPI). The preview scales to fill the window (whichever axis is the limit), the toolbar carries the
+PhotoCollage brand, and the hover buttons stay put while you use them. Everything runs in the
+browser: the wasm module renders the page locally and nothing is uploaded.
 
 `apps/web/ui/dist` is a plain static folder — host it anywhere. The easiest way to try it is to let
 the API serve it:

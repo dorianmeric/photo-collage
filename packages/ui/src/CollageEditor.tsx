@@ -19,6 +19,8 @@ export interface CollageEditorProps {
   engine: Engine;
   /** Optional REST endpoint, shown in the footer for people who prefer the API. */
   apiEndpoint?: string;
+  /** Name shown in the toolbar's top-left corner. */
+  title?: string;
 }
 
 /** Image extensions the editor offers to the engine (folders can contain anything). */
@@ -116,7 +118,7 @@ function welcomeStatus(): Status {
   };
 }
 
-export function CollageEditor({ engine, apiEndpoint }: CollageEditorProps) {
+export function CollageEditor({ engine, apiEndpoint, title = "PhotoCollage" }: CollageEditorProps) {
   const [snapshot, setSnapshot] = useState<Snapshot>(() => engine.snapshot());
   const [selected, setSelected] = useState<number | null>(null);
   const [status, setStatus] = useState<Status>(welcomeStatus);
@@ -335,6 +337,7 @@ export function CollageEditor({ engine, apiEndpoint }: CollageEditorProps) {
       onDrop={onDrop}
     >
       <Toolbar
+        appName={title}
         catalogue={engine.catalogue}
         snapshot={snapshot}
         photoCount={snapshot.photos.length}

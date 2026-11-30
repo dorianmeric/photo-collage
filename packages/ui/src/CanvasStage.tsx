@@ -127,6 +127,18 @@ function samePath(a: boolean[], b: boolean[]): boolean {
   return a.length === b.length && a.every((step, index) => step === b[index]);
 }
 
+/** True when two hover targets are the same, so pointer moves inside one cell stay free of renders. */
+function sameHover(a: Hover, b: Hover): boolean {
+  if (a === null || b === null) return a === b;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "slot" && b.kind === "slot") return a.slot === b.slot;
+  if (a.kind === "divider" && b.kind === "divider") {
+    return a.axis === b.axis && samePath(a.path, b.path);
+  }
+  if (a.kind === "edge" && b.kind === "edge") return a.edge === b.edge;
+  return false;
+}
+
 /** The photo a cell shows, including an uncommitted swap preview. */
 function previewPhoto(slot: SlotView, snapshot: Snapshot, gesture: Gesture | null): number {
   if (gesture?.kind !== "swap" || gesture.target === null) return slot.photo;
@@ -184,6 +196,7 @@ export function CanvasStage(props: CanvasStageProps) {
   } = props;
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const pressedSlot = useRef<number | null>(null);
@@ -191,25 +204,52 @@ export function CanvasStage(props: CanvasStageProps) {
   const [hover, setHover] = useState<Hover>(null);
   const [gesture, setGesture] = useState<Gesture | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; slot: number } | null>(null);
-  const [sizeTick, setSizeTick] = useState(0);
+  const [frame, setFrame] = useState({ width: 0, height: 0 });
 
-  // Repaint when the canvas is resized (window resize, toolbar wrap, log panel opened).
+  /** Update the hover target only when it actually changed (avoids repainting on every move). */
+  const updateHover = useCallback((next: Hover) => {
+    setHover((previous) => (sameHover(previous, next) ? previous : next));
+  }, []);
+
+  // The page is drawn at the largest size that fits the stage. The canvas itself has to be sized
+  // from the available frame: `max-width`/`max-height` alone never upscale a canvas, which used to
+  // leave the page at its backing-store size in the middle of a large window.
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const observer = new ResizeObserver(() => setSizeTick((tick) => tick + 1));
-    observer.observe(canvas);
+    const frame = frameRef.current;
+    if (!frame) return;
+    const measure = () =>
+      setFrame((previous) => {
+        const width = frame.clientWidth;
+        const height = frame.clientHeight;
+        return previous.width === width && previous.height === height
+          ? previous
+          : { width, height };
+      });
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(frame);
     return () => observer.disconnect();
   }, []);
 
-  const scale = useMemo(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return 1;
-    const cssWidth = canvas.getBoundingClientRect().width;
-    return cssWidth > 0 ? snapshot.canvas.width / cssWidth : 1;
-    // sizeTick forces this to be recomputed after layout changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [snapshot.canvas.width, sizeTick]);
+  const pageAspect = snapshot.canvas.width / Math.max(1, snapshot.canvas.height);
+  const fitted = useMemo(() => {
+    if (frame.width < 2 || frame.height < 2) return { width: 0, height: 0 };
+    let width = frame.width;
+    let height = width / pageAspect;
+    if (height > frame.height) {
+      height = frame.height;
+      width = height * pageAspect;
+    }
+    return {
+      width: Math.max(1, Math.floor(width)),
+      height: Math.max(1, Math.floor(height)),
+    };
+  }, [frame.width, frame.height, pageAspect]);
+
+  const scale = useMemo(
+    () => (fitted.width > 0 ? snapshot.canvas.width / fitted.width : 1),
+    [snapshot.canvas.width, fitted.width],
+  );
 
   // ---------------------------------------------------------------- painting
 
@@ -355,7 +395,8 @@ export function CanvasStage(props: CanvasStageProps) {
     hover,
     gesture,
     scale,
-    sizeTick,
+    fitted.width,
+    fitted.height,
     engine.photosVersion,
   ]);
 
@@ -551,16 +592,16 @@ export function CanvasStage(props: CanvasStageProps) {
     const grab = 5 * scale;
     const divider = dividerAt(snapshot, position.x, position.y, grab);
     if (divider) {
-      setHover({ kind: "divider", path: divider.path, axis: divider.axis });
+      updateHover({ kind: "divider", path: divider.path, axis: divider.axis });
       return;
     }
     const edge = pageEdgeAt(snapshot, position.x, position.y, 7 * scale);
     if (edge) {
-      setHover({ kind: "edge", edge });
+      updateHover({ kind: "edge", edge });
       return;
     }
     const slot = slotAt(snapshot, position.x, position.y);
-    setHover(slot ? { kind: "slot", slot: slot.slot } : null);
+    updateHover(slot ? { kind: "slot", slot: slot.slot } : null);
   };
 
   const onPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -805,26 +846,38 @@ export function CanvasStage(props: CanvasStageProps) {
               : null;
 
   return (
-    <div className={`pc-stage ${dropping ? "pc-dropping" : ""}`}>
-      <div className="pc-page">
+    <div
+      className={`pc-stage ${dropping ? "pc-dropping" : ""}`}
+      // Leaving the whole stage hides the hover UI; moving onto the icon strip (a child of the
+      // stage, drawn above the canvas) must not, or the strip would flicker on and off forever.
+      onPointerLeave={() => {
+        if (!gesture) updateHover(null);
+      }}
+    >
+      <div className="pc-page" ref={frameRef}>
         <canvas
           ref={canvasRef}
           className={`pc-canvas ${gesture ? "is-grabbing" : ""}`}
-          style={{ cursor, aspectRatio: `${snapshot.canvas.width} / ${snapshot.canvas.height}` }}
+          style={{
+            cursor,
+            width: fitted.width > 0 ? fitted.width : undefined,
+            height: fitted.height > 0 ? fitted.height : undefined,
+          }}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
           onPointerCancel={onPointerUp}
-          onPointerLeave={() => {
-            if (!gesture) setHover(null);
-          }}
           onContextMenu={onContextMenu}
           aria-label="Collage page"
           role="img"
         />
 
         {hoveredSlot && stripStyle && !menu && (
-          <div className="pc-icon-strip" style={stripStyle}>
+          <div
+            className="pc-icon-strip"
+            style={stripStyle}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
             <button
               type="button"
               className="pc-icon-btn"
