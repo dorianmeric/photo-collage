@@ -130,6 +130,7 @@ The repo is a Rust workspace plus an npm workspace, and the root package is the 
 
 ```
 src/main.rs                  umbrella package: `cargo run` → API + web editor
+scripts/package-web.mjs      `npm run build` → deployment zip for the web app
 packages/
   core/      collage-core       the engine: layout, options, crop maths, rendering, encoding
   utils/     collage-utils      logging, filename and path helpers (native front-ends only)
@@ -167,11 +168,18 @@ cargo build --release -p collage-gui -p collage-cli
 cargo build --release -p collage-api
 # binary: target/release/collage-api
 
-# Web app (static site)
+# Web app (static site + deployment archive)
 cargo install wasm-pack      # or rely on the npm-installed wasm-pack
 npm install
-npm run build                # wasm + Vite → apps/web/ui/dist
+npm run build                # wasm + Vite → apps/web/ui/dist, then a zip next to it
 ```
+
+`npm run build` leaves two things behind:
+
+- `apps/web/ui/dist/` — the site itself (`index.html`, `assets/*.js`, `assets/*.css`, `assets/*.wasm`);
+- `apps/web/ui/photo-collage-web-<version>.zip` — the same files at the root of one archive, ready to
+  unzip into a webroot. `npm run build:site` builds without zipping, and `npm run package:web` zips an
+  existing `dist/`.
 
 `--release` is strongly recommended: debug builds resize export tiles with unoptimized image code
 and are several times slower. Adding `-p <package>` to `cargo build` matters now that the root is a
@@ -180,7 +188,7 @@ workspace — a bare `cargo build --release` builds every target.
 ### Run everything with one command
 
 ```bash
-npm install && npm run build   # once: produces apps/web/ui/dist (wasm + React bundle)
+npm install && npm run build   # once: apps/web/ui/dist + the deployment zip
 cargo run                      # http://127.0.0.1:8080
 ```
 
@@ -281,6 +289,40 @@ cargo run        # API + editor on http://127.0.0.1:8080
 ```
 
 or point `COLLAGE_STATIC_DIR` at the folder when running `collage-api` from somewhere else.
+
+### Deploying to a static web server
+
+Every build also writes a deployment archive:
+
+```bash
+npm run build
+# site:     apps/web/ui/dist/
+# archive:  apps/web/ui/photo-collage-web-<version>.zip   (index.html at the zip root)
+
+# nginx/Apache: unzip it into the webroot and open the site
+sudo mkdir -p /var/www/photo-collage
+sudo unzip apps/web/ui/photo-collage-web-0.4.0.zip -d /var/www/photo-collage
+```
+
+All asset URLs are relative (`base: "./"`), so the archive works at a domain root and under a
+subpath such as `https://example.com/collage/`. A minimal nginx server block:
+
+```nginx
+server {
+    listen 80;
+    root /var/www/photo-collage;
+    index index.html;
+
+    # Only needed on nginx < 1.21 (newer versions map .wasm already); the browser
+    # stream-compiles the module when it is served as application/wasm.
+    location ~ \.wasm$ {
+        default_type application/wasm;
+    }
+}
+```
+
+Nothing else is required: no rewrite rules, no API, no Node runtime. The page renders locally in the
+browser and photos never leave the machine.
 
 ## Usage — REST API
 

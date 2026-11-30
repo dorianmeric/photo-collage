@@ -4,6 +4,7 @@
 # Node / web build
 node_modules/
 apps/web/ui/dist/
+apps/web/ui/photo-collage-web-*.zip
 apps/web/ui/src/wasm/
 *.tsbuildinfo
 

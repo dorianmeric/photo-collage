@@ -10,8 +10,10 @@
   ],
   "scripts": {
     "build:wasm": "wasm-pack build apps/web/web-wasm --target web --release --out-dir ../ui/src/wasm --out-name collage_web_wasm",
+    "build:site": "npm run build:wasm && npm run build --workspace @photo-collage/web",
     "dev": "npm run build:wasm && npm run dev --workspace @photo-collage/web",
-    "build": "npm run build:wasm && npm run build --workspace @photo-collage/web",
+    "build": "npm run build:site && npm run package:web",
+    "package:web": "node scripts/package-web.mjs",
     "preview": "npm run preview --workspace @photo-collage/web",
     "typecheck": "npm run typecheck --workspace @photo-collage/ui && npm run typecheck --workspace @photo-collage/web",
     "test:rust": "cargo test --workspace"

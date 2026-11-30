@@ -302,7 +302,7 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Build the static site
+      - name: Build the static site and package it
         run: npm run build
 
       - name: Package
@@ -312,7 +312,26 @@ jobs:
           VERSION="${{ steps.vars.outputs.version }}"
           NAME="photo-collage-web-${VERSION}"
           mkdir -p out
-          ( cd apps/web/ui/dist && zip -qr "../../../../out/${NAME}.zip" . )
+
+          # `npm run build` already wrote the deployment archive: the site files sit at the zip
+          # root and every asset URL is relative, so unzipping into a webroot (or a subpath) works.
+          # Rename it to the release version so a tag can never leave a mismatched file name.
+          ZIP="$(ls apps/web/ui/photo-collage-web-*.zip | head -n1)"
+          cp "$ZIP" "out/${NAME}.zip"
+
+          # Prove it is a complete deployment rather than a blank page: index.html at the root,
+          # the bundle and the WebAssembly module inside. `case` avoids the `grep -q`/SIGPIPE
+          # problem the Windows packaging step works around.
+          LISTING="$(unzip -l "out/${NAME}.zip")"
+          echo "$LISTING"
+          case "$LISTING" in
+            *"index.html"*) ;;
+            *) echo "::error::${NAME}.zip has no index.html at its root"; exit 1 ;;
+          esac
+          case "$LISTING" in
+            *.wasm*) ;;
+            *) echo "::error::${NAME}.zip has no .wasm module"; exit 1 ;;
+          esac
           ls -l out
 
       - uses: actions/upload-artifact@v4
@@ -334,6 +353,15 @@ jobs:
 
       - name: List artifacts
         run: ls -lR artifacts
+
+      # The release must always carry the browser build next to the desktop/CLI archives and the
+      # API server; failing here beats silently publishing a release without it.
+      - name: Verify the web build is published
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls artifacts/photo-collage-web-*.zip
+          test "$(ls artifacts/photo-collage-web-*.zip | wc -l)" -eq 1
 
       - name: Checksums
         working-directory: artifacts
@@ -360,18 +388,27 @@ jobs:
             Ships a GUI plus a scriptable `--export` mode. No account, no watermark, no
             uploads — MIT licensed.
 
-            **Downloads** — pick the archive for your platform and unpack it; the binary
-            needs no runtime other than your OS's graphics stack. Windows users: take
-            `windows-x64.zip` for 64-bit Windows and `windows-x86.zip` for 32-bit Windows —
-            both are plain `.zip` files with `photo-collage.exe` inside. Debian/Ubuntu users
-            can install the `.deb`; Arch users the `-linux-x86_64.pkg.tar.zst`.
+            **Downloads** — pick the archive for your platform and unpack it. Each desktop archive
+            contains the GUI (`photo-collage`) and the headless CLI (`photo-collage-cli`), which
+            share the same engine. Windows users: take `windows-x64.zip` for 64-bit Windows and
+            `windows-x86.zip` for 32-bit Windows — both are plain `.zip` files with
+            `photo-collage.exe` inside. Debian/Ubuntu users can install the `.deb`; Arch users the
+            `-linux-x86_64.pkg.tar.zst`.
+
+            **Web (WASM)** — `photo-collage-web-<version>.zip` is the whole editor as a static
+            site. Unzip it into a webroot (nginx, Apache, S3, GitHub Pages), open `index.html`, and
+            it runs entirely in the browser: no server, no uploads. Older nginx servers need
+            `.wasm` served as `application/wasm` (nginx 1.21+ already does).
+
+            **API** — `collage-api-<version>-linux-x64.tar.gz` serves a REST endpoint
+            (`POST /api/collage`) and can host the web build too; see the README.
 
             ```bash
             # GUI
             photo-collage photos/*.jpg
 
             # Scripted, no window
-            photo-collage -v --export -o collage.jpg photos/*.jpg
+            photo-collage-cli -v --export -o collage.jpg photos/*.jpg
             ```
 
             See `--help` for formats, DPI, borders, seeds and margins. Verify downloads
