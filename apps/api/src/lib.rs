@@ -12,13 +12,14 @@
 pub mod multipart;
 pub mod routes;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use actix_cors::Cors;
 use actix_files::Files;
 use actix_web::body::{BoxBody, EitherBody};
 use actix_web::dev::{ServiceFactory, ServiceRequest, ServiceResponse};
 use actix_web::{App, web};
+use log::{info, warn};
 
 /// Server settings, read from the environment once at start-up.
 #[derive(Clone, Debug)]
@@ -46,6 +47,9 @@ impl Default for ApiConfig {
 
 impl ApiConfig {
     /// Read the settings from the environment, falling back to the defaults above.
+    ///
+    /// `COLLAGE_STATIC_DIR` wins; without it the browser build that ships in this repository
+    /// (`apps/web/ui/dist`) is served when it exists, so `cargo run` at the root is enough.
     pub fn from_env() -> Self {
         Self {
             bind: std::env::var("COLLAGE_BIND").unwrap_or_else(|_| Self::default().bind),
@@ -55,7 +59,114 @@ impl ApiConfig {
                 .and_then(|value| value.parse().ok())
                 .filter(|value| *value > 0)
                 .unwrap_or(40),
-            static_dir: std::env::var_os("COLLAGE_STATIC_DIR").map(PathBuf::from),
+            static_dir: match std::env::var_os("COLLAGE_STATIC_DIR") {
+                Some(dir) => Some(PathBuf::from(dir)),
+                None => default_static_dir(),
+            },
+        }
+    }
+}
+
+/// The browser build that ships in this repository, if it has been built.
+///
+/// # What it does
+/// Looks for `apps/web/ui/dist` relative to this crate (the normal case) and relative to the
+/// current directory (a binary run from somewhere else), and returns it only when it actually
+/// contains an `index.html` — an empty or half-removed folder must not shadow the landing page.
+///
+/// # How to use
+/// ```ignore
+/// let dir = collage_api::default_static_dir();
+/// ```
+pub fn default_static_dir() -> Option<PathBuf> {
+    // `apps/api` → `apps` → repository root, so the path has no `..` in it and logs stay readable.
+    let from_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|apps| apps.parent())
+        .map(|root| root.join("apps/web/ui/dist"));
+    let from_cwd = Some(PathBuf::from("apps/web/ui/dist"));
+    from_manifest
+        .into_iter()
+        .chain(from_cwd)
+        .find(|dir| is_web_build(dir))
+}
+
+/// True when `dir` holds a built browser editor (`index.html` at its root).
+pub fn is_web_build(dir: &Path) -> bool {
+    dir.join("index.html").is_file()
+}
+
+/// Start the HTTP server and block until it is stopped.
+///
+/// # What it does
+/// 1. Reads [`ApiConfig`] from the environment and installs the shared logger (`COLLAGE_LOG`).
+/// 2. Reports the limits, the API endpoints and whether the browser editor is available.
+/// 3. Runs actix-web on `COLLAGE_BIND` (default `127.0.0.1:8080`).
+///
+/// Both entry points use this: `cargo run` at the repository root (the umbrella package) and
+/// `cargo run -p collage-api` (or the released `collage-api` binary).
+///
+/// # How to use
+/// ```ignore
+/// fn main() -> std::io::Result<()> { collage_api::run() }
+/// ```
+///
+/// # Output
+/// `Ok(())` when the server shuts down cleanly, or the bind error (port in use, bad address).
+pub fn run() -> std::io::Result<()> {
+    let config = ApiConfig::from_env();
+    let (verbose, quiet) = verbosity_from_env();
+    let _store = collage_utils::logging::init(verbose, quiet, false);
+
+    let bind = config.bind.clone();
+    info!(
+        "collage-api {} starting on http://{bind}",
+        env!("CARGO_PKG_VERSION")
+    );
+    info!(
+        "limits: {} MB per request, {} photos per collage",
+        config.max_upload_bytes / (1024 * 1024),
+        config.max_photos
+    );
+    match config.static_dir.as_deref() {
+        Some(dir) if is_web_build(dir) => {
+            info!("browser editor: http://{bind}/ (from {})", dir.display());
+        }
+        Some(dir) => warn!(
+            "no web build at {} (missing index.html); run `npm install && npm run build` to serve the browser editor",
+            dir.display()
+        ),
+        None => warn!(
+            "no web build found; run `npm install && npm run build` to serve the browser editor"
+        ),
+    }
+    info!("endpoints: GET /healthz, GET /api/options, POST /api/layout, POST /api/collage");
+
+    actix_web::rt::System::new().block_on(async move {
+        actix_web::HttpServer::new(move || build_app(config.clone()))
+            .bind(&bind)?
+            .run()
+            .await
+    })
+}
+
+/// Map `COLLAGE_LOG` to the shared logger's verbosity flags.
+///
+/// Accepts `trace`, `debug`, `info` (default), `warn`, `error`, `off`.
+fn verbosity_from_env() -> (u8, bool) {
+    match std::env::var("COLLAGE_LOG")
+        .unwrap_or_else(|_| "info".to_string())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "trace" => (3, false),
+        "debug" => (2, false),
+        "info" => (1, false),
+        "warn" | "warning" => (0, false),
+        "error" | "off" | "none" => (0, true),
+        other => {
+            eprintln!("warning: unknown COLLAGE_LOG value `{other}`; using info");
+            (1, false)
         }
     }
 }
@@ -72,9 +183,12 @@ fn megabytes_from_env(name: &str, fallback: usize) -> usize {
 /// Build the application (routes, middleware, limits).
 ///
 /// # What it does
-/// Registers the four endpoints, a permissive CORS policy (the browser app may call the API from a
-/// different origin), a request logger, the multipart body limit and — when
-/// `COLLAGE_STATIC_DIR` is set — the static web build at `/`.
+/// Registers the four API endpoints, a permissive CORS policy (the browser app may call the API from
+/// a different origin), the multipart body limit and the browser editor at `/`.
+///
+/// The web build is served from [`ApiConfig::static_dir`] when it contains an `index.html`.
+/// Otherwise `/` returns a short instructions page, so a `cargo run` before `npm run build` explains
+/// itself instead of answering 404.
 ///
 /// # How to use
 /// ```ignore
@@ -96,6 +210,7 @@ pub fn build_app(
 > {
     let max_upload = config.max_upload_bytes;
     let static_dir = config.static_dir.clone();
+    let web_build = static_dir.as_deref().filter(|dir| is_web_build(dir));
 
     let app = App::new()
         .app_data(web::Data::new(config))
@@ -111,8 +226,8 @@ pub fn build_app(
         .service(web::resource("/api/layout").route(web::post().to(routes::layout)))
         .service(web::resource("/api/collage").route(web::post().to(routes::collage)));
 
-    match static_dir {
+    match web_build {
         Some(dir) => app.service(Files::new("/", dir).index_file("index.html")),
-        None => app,
+        None => app.route("/", web::get().to(routes::landing)),
     }
 }

@@ -3786,6 +3786,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "photo-collage"
+version = "0.4.0"
+dependencies = [
+ "collage-api",
+]
+
+[[package]]
 name = "pico-args"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

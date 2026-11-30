@@ -103,6 +103,49 @@ pub async fn health() -> HttpResponse {
     }))
 }
 
+/// `GET /` — the browser editor when it has been built, instructions when it has not.
+pub async fn landing() -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type("text/html; charset=utf-8")
+        .body(LANDING_HTML.replace("__VERSION__", env!("CARGO_PKG_VERSION")))
+}
+
+/// Shown at `/` until `apps/web/ui/dist` exists, so `cargo run` never answers 404 at the root.
+const LANDING_HTML: &str = r#"<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PhotoCollage server</title>
+    <style>
+      body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+             background: #1c1c1e; color: #ececf1; font: 15px/1.6 "Segoe UI", system-ui, sans-serif; }
+      main { max-width: 660px; padding: 32px; }
+      h1 { margin: 0 0 8px; font-size: 24px; }
+      h2 { margin: 28px 0 6px; font-size: 16px; text-transform: uppercase; letter-spacing: .04em; color: #9b9ba2; }
+      p { color: #b9b9c0; }
+      code, pre { background: #232326; border: 1px solid #3a3a40; border-radius: 6px; }
+      code { padding: 2px 6px; }
+      pre { padding: 12px 14px; overflow: auto; }
+      a { color: #00a8ff; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>PhotoCollage server</h1>
+      <p>Version __VERSION__. The REST API is running, but the browser editor has not been built yet.</p>
+      <pre><code>npm install
+npm run build</code></pre>
+      <p>Then restart this server. It serves <code>apps/web/ui/dist</code> automatically, or set
+         <code>COLLAGE_STATIC_DIR</code> to point at another build.</p>
+      <h2>API</h2>
+      <p><a href="/healthz">GET /healthz</a> · <a href="/api/options">GET /api/options</a> ·
+         POST /api/layout · POST /api/collage</p>
+    </main>
+  </body>
+</html>
+"#;
+
 /// `GET /api/options` — the vocabulary a client needs to build a form.
 pub async fn options(state: web::Data<ApiConfig>) -> HttpResponse {
     let defaults = CollageOptions::default();

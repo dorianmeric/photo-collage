@@ -12,8 +12,8 @@ grid or mood board.** One engine, four ways to use it:
 | --- | --- | --- |
 | **Desktop** | The full editor: drag photos in, drag borders, zoom, rotate, export | `photo-collage` |
 | **CLI** | Headless, scriptable render — same options, same pixels | `photo-collage-cli` |
-| **Web (WASM)** | The same editor in a browser, rendering locally, no upload | static site |
-| **REST API** | `POST` photos + parameters, get the image back | `collage-api` |
+| **Web (WASM)** | The same editor in a browser, rendering locally, no upload | static site, or served by `cargo run` |
+| **REST API** | `POST` photos + parameters, get the image back | `collage-api` / `cargo run` |
 
 No account, no subscription, no watermark, no upload. The desktop app runs offline on Windows, macOS
 and Linux; the web app never sends your photos anywhere; the API is something you self-host if you
@@ -125,9 +125,11 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
 
 ## Repository layout
 
-The repo is a Rust workspace plus an npm workspace:
+The repo is a Rust workspace plus an npm workspace, and the root package is the server entry point
+(so a bare `cargo run` starts the API and the browser editor together):
 
 ```
+src/main.rs                  umbrella package: `cargo run` → API + web editor
 packages/
   core/      collage-core       the engine: layout, options, crop maths, rendering, encoding
   utils/     collage-utils      logging, filename and path helpers (native front-ends only)
@@ -174,6 +176,19 @@ npm run build                # wasm + Vite → apps/web/ui/dist
 `--release` is strongly recommended: debug builds resize export tiles with unoptimized image code
 and are several times slower. Adding `-p <package>` to `cargo build` matters now that the root is a
 workspace — a bare `cargo build --release` builds every target.
+
+### Run everything with one command
+
+```bash
+npm install && npm run build   # once: produces apps/web/ui/dist (wasm + React bundle)
+cargo run                      # http://127.0.0.1:8080
+```
+
+`cargo run` starts the actix-web server from the root package. It serves the REST API under
+`/api/*` **and** the browser editor at `/`, so one process gives you both. If the web build is
+missing it still starts and shows a page explaining `npm run build`; `COLLAGE_STATIC_DIR` can point
+at a build elsewhere. `cargo run -p collage-api` runs exactly the same server while building only the
+API package.
 
 ## Usage — desktop
 
@@ -257,13 +272,20 @@ border drags, page-edge drags into a free-form sheet, and Export (a direct downl
 PPI). Everything runs in the browser: the wasm module renders the page locally and nothing is
 uploaded.
 
-`apps/web/ui/dist` is a plain static folder — host it anywhere. To serve it from the API instead,
-point `COLLAGE_STATIC_DIR` at it.
+`apps/web/ui/dist` is a plain static folder — host it anywhere. The easiest way to try it is to let
+the API serve it:
+
+```bash
+cargo run        # API + editor on http://127.0.0.1:8080
+```
+
+or point `COLLAGE_STATIC_DIR` at the folder when running `collage-api` from somewhere else.
 
 ## Usage — REST API
 
 ```bash
-cargo run -p collage-api
+cargo run                    # repository root: REST API + browser editor on :8080
+cargo run -p collage-api     # the API package alone (same server)
 # collage-api 0.4.0 starting on http://127.0.0.1:8080
 ```
 
@@ -332,7 +354,7 @@ Server configuration:
 | `COLLAGE_BIND` | `127.0.0.1:8080` | listen address |
 | `COLLAGE_MAX_UPLOAD_MB` | `64` | total request size limit |
 | `COLLAGE_MAX_PHOTOS` | `40` | photos accepted per request |
-| `COLLAGE_STATIC_DIR` | unset | directory with the web build to serve at `/` |
+| `COLLAGE_STATIC_DIR` | `apps/web/ui/dist` when built | directory with the web build to serve at `/` |
 | `COLLAGE_LOG` | `info` | `off`/`error`/`warn`/`info`/`debug`/`trace` |
 
 The API is stateless: photos are decoded in memory, rendered and dropped when the request ends.

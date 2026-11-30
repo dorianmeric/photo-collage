@@ -1,3 +1,23 @@
+[package]
+name = "photo-collage"
+# The umbrella package: `cargo run` at the repository root starts the actix-web server, which
+# serves the REST API and the browser (WASM) editor. The desktop editor is `collage-gui` and the
+# headless exporter is `collage-cli`; build those with `-p`.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "PhotoCollage server: REST API + browser editor in one `cargo run`"
+
+[[bin]]
+name = "collage"
+path = "src/main.rs"
+
+[dependencies]
+collage-api.workspace = true
+
 [workspace]
 resolver = "2"
 members = [
@@ -47,6 +67,7 @@ console_error_panic_hook = "0.1"
 # Internal crates
 collage-core = { path = "packages/core" }
 collage-utils = { path = "packages/utils" }
+collage-api = { path = "apps/api" }
 
 [profile.release]
 opt-level = 3

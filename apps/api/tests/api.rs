@@ -312,7 +312,7 @@ async fn a_layout_can_be_round_tripped_into_a_render() {
     assert_eq!(decoded.width(), 661); // 210 mm at 80 PPI
 }
 
-/// The web build can be served next to the API when `COLLAGE_STATIC_DIR` is set.
+/// The web build can be served next to the API when it exists on disk.
 #[actix_web::test]
 async fn static_files_are_served_when_configured() {
     let dir = std::env::temp_dir().join("pcs-api-static");
@@ -337,6 +337,51 @@ async fn static_files_are_served_when_configured() {
     let health = test::TestRequest::get().uri("/healthz").to_request();
     let response = test::call_service(&app, health).await;
     assert_eq!(response.status(), StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a web build, `/` explains how to produce one instead of answering 404.
+#[actix_web::test]
+async fn landing_explains_the_missing_web_build() {
+    let mut config = test_config();
+    config.static_dir = None;
+    let app = test::init_service(build_app(config)).await;
+
+    let request = test::TestRequest::get().uri("/").to_request();
+    let response = test::call_service(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "text/html; charset=utf-8"
+    );
+    let body = test::read_body(response).await;
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("npm run build"), "{html}");
+    assert!(html.contains(env!("CARGO_PKG_VERSION")), "{html}");
+
+    // The API is unaffected.
+    let health = test::TestRequest::get().uri("/healthz").to_request();
+    let response = test::call_service(&app, health).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// A directory is only treated as a web build when it actually contains `index.html`.
+#[actix_web::test]
+async fn a_half_removed_build_is_not_served() {
+    let dir = std::env::temp_dir().join("pcs-api-empty-static");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!collage_api::is_web_build(&dir));
+
+    let mut config = test_config();
+    config.static_dir = Some(dir.clone());
+    let app = test::init_service(build_app(config)).await;
+    let request = test::TestRequest::get().uri("/").to_request();
+    let response = test::call_service(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = test::read_body(response).await;
+    assert!(String::from_utf8_lossy(&body).contains("npm run build"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
