@@ -31,19 +31,6 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 **US Letter**, **Square**, or the screen/photo ratios **4:3**, **16:9**, **21:9** and **32:9** —
 portrait or landscape — or drag the edge of the paper to any size you like.
 
-```
-+---------------------------+            Hover a photo for its four buttons:
-|  +-------+  +------+      |              ⇄  swap with another photo
-|  |  hero |  |      |  +--+|              🔍 zoom inside the frame
-|  |       |  +------+  |  ||              ✥  move inside the frame
-|  |       |  +------+  +--+|              ↻  turn 90° clockwise
-|  +-------+  |      |      |
-|  +-------------+  +--+    |            Press and hold a button, drag, release.
-|  |             |  |  |    |            (The rotate button is a single click.)
-|  +-------------+  +--+    |
-+---------------------------+
-```
-
 ## Screenshots & demos
 
 The desktop app with ten photos on an A4 portrait page:
