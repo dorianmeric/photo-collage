@@ -343,7 +343,7 @@ npm run build
 
 # nginx/Apache: unzip it into the webroot and open the site
 sudo mkdir -p /var/www/photo-collage
-sudo unzip apps/web/ui/photo-collage-web-0.5.0.zip -d /var/www/photo-collage
+sudo unzip apps/web/ui/photo-collage-web-0.6.0.zip -d /var/www/photo-collage
 ```
 
 All asset URLs are relative (`base: "./"`), so the archive works at a domain root and under a
@@ -371,7 +371,7 @@ browser and photos never leave the machine.
 ```bash
 cargo run                    # repository root: REST API + browser editor on :8080
 cargo run -p collage-api     # the API package alone (same server)
-# collage-api 0.5.0 starting on http://127.0.0.1:8080
+# collage-api 0.6.0 starting on http://127.0.0.1:8080
 ```
 
 | Endpoint | What it does |
