@@ -315,8 +315,13 @@ jobs:
 
           # `npm run build` already wrote the deployment archive: the site files sit at the zip
           # root and every asset URL is relative, so unzipping into a webroot (or a subpath) works.
-          # Rename it to the release version so a tag can never leave a mismatched file name.
-          ZIP="$(ls apps/web/ui/photo-collage-web-*.zip | head -n1)"
+          # Take the archive with this release's version by name (a glob could pick up a stale
+          # leftover) so a tag can never leave a mismatched file name.
+          ZIP="apps/web/ui/photo-collage-web-${VERSION}.zip"
+          if [ ! -f "$ZIP" ]; then
+            echo "::error::no web archive at $ZIP (npm run build writes it from the Cargo version)"
+            exit 1
+          fi
           cp "$ZIP" "out/${NAME}.zip"
 
           # Prove it is a complete deployment rather than a blank page: index.html at the root,
