@@ -67,6 +67,45 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
 
 ![Pressing New Layout four times](assets/new-layout.gif)
 
+## Download
+
+Prebuilt binaries are on the [releases page](https://github.com/dorianmeric/photo-collage/releases/latest):
+every release carries the desktop editor, the CLI, the API server and the deployable web app. Pick the
+one file you need.
+
+| You want | File | Contains |
+| --- | --- | --- |
+| **Desktop editor** on Windows 64-bit | `photo-collage-<version>-windows-x64.zip` | `photo-collage.exe` + `photo-collage-cli.exe` |
+| **Desktop editor** on Windows 32-bit | `photo-collage-<version>-windows-x86.zip` | the same two, 32-bit |
+| **Desktop editor** on macOS, Apple Silicon | `photo-collage-<version>-macos-arm64.tar.gz` | `photo-collage` + `photo-collage-cli` |
+| **Desktop editor** on macOS, Intel | `photo-collage-<version>-macos-x64.tar.gz` | the same two, x86_64 |
+| **Desktop editor** on Linux | `photo-collage-<version>-linux-x64.tar.gz` | the same two, glibc |
+| Debian / Ubuntu package | `photo-collage_<version>_amd64.deb` | both binaries in `/usr/bin` |
+| Arch package | `photo-collage-<version>-linux-x86_64.pkg.tar.zst` | the same, as a pacman package |
+| **Self-hosted web app** | `photo-collage-web-<version>.zip` | the static site: `index.html` + `assets/` |
+| API server | `collage-api-<version>-linux-x64.tar.gz` | `collage-api` |
+
+Every desktop archive holds the GUI (`photo-collage`) **and** the headless CLI
+(`photo-collage-cli`) — they share one engine, so the archive is the whole product. Unpack it
+anywhere and run the binary; on Linux the usual X11/Wayland and GL libraries are needed at runtime
+and the `.deb` and `.pkg.tar.zst` are what declares them for you.
+
+**Self-hosting the web app.** `photo-collage-web-<version>.zip` is the browser editor itself, not an
+installer: unzip it into any webroot (nginx, Apache, S3, GitHub Pages) and open `index.html`. The
+site files sit at the root of the zip and every asset URL is relative, so it works at a domain root
+and under a subpath such as `https://example.com/collage/`. Nothing else is required — no Node
+runtime, no server, no rewrite rules — and no photo ever leaves the visitor's machine, because the
+wasm module renders the page in their browser. Only nginx older than 1.21 needs `.wasm` mapped to
+`application/wasm`; see
+[Deploying to a static web server](#deploying-to-a-static-web-server). If you just want to *use* the
+editor, skip the download: the [live demo](https://dorianmeric.github.io/photo-collage/) is the same
+build.
+
+The builds are not code-signed or notarised, so the first launch may need a nudge: on macOS
+right-click the binary → *Open* (or `xattr -d com.apple.quarantine photo-collage`), on Windows
+*More info* → *Run anyway* in the SmartScreen prompt. Check a download against the `SHA256SUMS.txt`
+attached to the same release.
+
 ## Features
 
 - **Randomised asymmetric grids** — recursive BSP splitting with jittered split points and
@@ -116,114 +155,6 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
 - **Fast** — parallel decode on native targets; exports resample Lanczos3 from the original pixels,
   not from previews.
 
-## Repository layout
-
-The repo is a Rust workspace plus an npm workspace, and the root package is the server entry point
-(so a bare `cargo run` starts the API and the browser editor together):
-
-```
-src/main.rs                  umbrella package: `cargo run` → API + web editor
-run-desktop-gui.ps1          Windows: run the desktop editor (release)
-run-cli.ps1                  Windows: run the headless exporter (release)
-run-web.ps1                  Windows: build + serve the browser editor (wasm, static)
-run-api.ps1                  Windows: run the REST API server (release)
-scripts/package-web.mjs      `npm run build` → deployment zip for the web app
-packages/
-  core/      collage-core       the engine: layout, options, crop maths, rendering, encoding
-  utils/     collage-utils      logging, filename and path helpers (native front-ends only)
-  ui/        @photo-collage/ui  React + TypeScript editor components (engine-agnostic)
-apps/
-  gui/       collage-gui        desktop editor      → binary `photo-collage`
-  cli/       collage-cli        headless exporter   → binary `photo-collage-cli`
-  api/       collage-api        actix-web REST API  → binary `collage-api`
-  web/
-    web-wasm/  collage-web-wasm wasm-bindgen bindings around the engine
-    ui/        @photo-collage/web  Vite app that loads the wasm and renders <CollageEditor/>
-```
-
-`packages/core` has no knowledge of windows, dialogs, HTTP or JavaScript, and compiles for native
-targets and `wasm32-unknown-unknown`. Photos reach the renderer through a `PhotoSource` (files,
-decoded uploads, or compressed browser bytes), which is what lets four front-ends share one
-pipeline. See [PLAN.md](PLAN.md) for the full design.
-
-## Requirements
-
-- [Rust](https://rustup.rs/) 1.88+ (edition 2024; the code uses let-chains)
-- A GPU/desktop environment supported by [eframe](https://crates.io/crates/eframe) for the desktop
-  editor (Windows, macOS, Linux). The CLI, the API and the web build need no window at all.
-- For the web build: [Node.js](https://nodejs.org/) 20.19+ or 22.12+, and `wasm-pack` (installed by
-  `npm install` from the `wasm-pack` npm package).
-
-## Build
-
-```bash
-# Desktop editor + CLI (release)
-cargo build --release -p collage-gui -p collage-cli
-# binaries: target/release/photo-collage, target/release/photo-collage-cli
-
-# REST API
-cargo build --release -p collage-api
-# binary: target/release/collage-api
-
-# Web app (static site + deployment archive)
-cargo install wasm-pack      # or rely on the npm-installed wasm-pack
-npm install
-npm run build                # wasm + Vite → apps/web/ui/dist, then a zip next to it
-```
-
-`npm run build` leaves two things behind:
-
-- `apps/web/ui/dist/` — the site itself (`index.html`, `assets/*.js`, `assets/*.css`, `assets/*.wasm`);
-- `apps/web/ui/photo-collage-web-<version>.zip` — the same files at the root of one archive, ready to
-  unzip into a webroot. `npm run build:site` builds without zipping, and `npm run package:web` zips an
-  existing `dist/`.
-
-`--release` is strongly recommended: debug builds resize export tiles with unoptimized image code
-and are several times slower. Adding `-p <package>` to `cargo build` matters now that the root is a
-workspace — a bare `cargo build --release` builds every target.
-
-### Run everything with one command
-
-```bash
-npm install && npm run build   # once: apps/web/ui/dist + the deployment zip
-cargo run                      # http://127.0.0.1:8080
-```
-
-`cargo run` starts the actix-web server from the root package. It serves the REST API under
-`/api/*` **and** the browser editor at `/`, so one process gives you both. If the web build is
-missing it still starts and shows a page explaining `npm run build`; `COLLAGE_STATIC_DIR` can point
-at a build elsewhere. `cargo run -p collage-api` runs exactly the same server while building only the
-API package.
-
-### Windows run scripts
-
-Four PowerShell scripts in the repository root wrap the commands above. Each one builds the release
-binary when it is missing and forwards any extra arguments:
-
-| Script | What it runs |
-| --- | --- |
-| `.\run-desktop-gui.ps1` | the desktop editor, `cargo run --release -p collage-gui`; arguments are photo paths |
-| `.\run-cli.ps1` | the headless exporter, `cargo run --release -p collage-cli`; arguments go to the CLI (`--help`, `-o`, `--seed`, …) |
-| `.\run-web.ps1` | builds `apps/web/ui/dist` when it is missing or older than its sources, then serves the static wasm editor at `http://127.0.0.1:8080` with `vite preview` — no server, no API. Switches: `-Rebuild`, `-BuildOnly`, `-NoBrowser`, `-Host`, `-Port` |
-| `.\run-api.ps1` | the REST API server, `cargo run --release -p collage-api` |
-
-```powershell
-.\run-desktop-gui.ps1 .\photos
-.\run-cli.ps1 -v --seed 4212 -o .\collage.jpg .\photos
-.\run-web.ps1
-.\run-api.ps1
-```
-
-`run-web.ps1` reuses an up-to-date `dist/` and rebuilds it (wasm + Vite) when a source file is
-newer, so editing the React editor and re-running it is enough. It only serves the static build:
-the collage is laid out and rendered in the page by the wasm engine, so nothing is uploaded and no
-REST API is started. `run-api.ps1` serves that same web build next to `/api/*` whenever
-`apps/web/ui/dist` exists — that is the server's normal behaviour — so set `COLLAGE_STATIC_DIR`
-elsewhere if you want the API on its own.
-
-If Windows refuses to run them ("running scripts is disabled on this system"), call them through
-`powershell -ExecutionPolicy Bypass -File .\run-web.ps1`, or allow local scripts once with
-`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
 ## Usage — desktop
 
@@ -492,6 +423,116 @@ of service: the file is tiny and the decoded pixels are enormous. Every such pat
 Two operational notes: run the API behind a reverse proxy that terminates TLS, and add a rate limit
 there if the instance is public — the render gate bounds *how much* work runs at once, not how often
 a caller may ask. Nothing is written to disk, so there is no upload directory to protect.
+
+## Build
+
+### Requirements
+
+- [Rust](https://rustup.rs/) 1.88+ (edition 2024; the code uses let-chains)
+- A GPU/desktop environment supported by [eframe](https://crates.io/crates/eframe) for the desktop
+  editor (Windows, macOS, Linux). The CLI, the API and the web build need no window at all.
+- For the web build: [Node.js](https://nodejs.org/) 20.19+ or 22.12+, and `wasm-pack` (installed by
+  `npm install` from the `wasm-pack` npm package).
+
+### Build commands
+```bash
+# Desktop editor + CLI (release)
+cargo build --release -p collage-gui -p collage-cli
+# binaries: target/release/photo-collage, target/release/photo-collage-cli
+
+# REST API
+cargo build --release -p collage-api
+# binary: target/release/collage-api
+
+# Web app (static site + deployment archive)
+cargo install wasm-pack      # or rely on the npm-installed wasm-pack
+npm install
+npm run build                # wasm + Vite → apps/web/ui/dist, then a zip next to it
+```
+
+`npm run build` leaves two things behind:
+
+- `apps/web/ui/dist/` — the site itself (`index.html`, `assets/*.js`, `assets/*.css`, `assets/*.wasm`);
+- `apps/web/ui/photo-collage-web-<version>.zip` — the same files at the root of one archive, ready to
+  unzip into a webroot. `npm run build:site` builds without zipping, and `npm run package:web` zips an
+  existing `dist/`.
+
+`--release` is strongly recommended: debug builds resize export tiles with unoptimized image code
+and are several times slower. Adding `-p <package>` to `cargo build` matters now that the root is a
+workspace — a bare `cargo build --release` builds every target.
+
+### Run everything with one command
+
+```bash
+npm install && npm run build   # once: apps/web/ui/dist + the deployment zip
+cargo run                      # http://127.0.0.1:8080
+```
+
+`cargo run` starts the actix-web server from the root package. It serves the REST API under
+`/api/*` **and** the browser editor at `/`, so one process gives you both. If the web build is
+missing it still starts and shows a page explaining `npm run build`; `COLLAGE_STATIC_DIR` can point
+at a build elsewhere. `cargo run -p collage-api` runs exactly the same server while building only the
+API package.
+
+### Windows run scripts
+
+Four PowerShell scripts in the repository root wrap the commands above. Each one builds the release
+binary when it is missing and forwards any extra arguments:
+
+| Script | What it runs |
+| --- | --- |
+| `.\run-desktop-gui.ps1` | the desktop editor, `cargo run --release -p collage-gui`; arguments are photo paths |
+| `.\run-cli.ps1` | the headless exporter, `cargo run --release -p collage-cli`; arguments go to the CLI (`--help`, `-o`, `--seed`, …) |
+| `.\run-web.ps1` | builds `apps/web/ui/dist` when it is missing or older than its sources, then serves the static wasm editor at `http://127.0.0.1:8080` with `vite preview` — no server, no API. Switches: `-Rebuild`, `-BuildOnly`, `-NoBrowser`, `-Host`, `-Port` |
+| `.\run-api.ps1` | the REST API server, `cargo run --release -p collage-api` |
+
+```powershell
+.\run-desktop-gui.ps1 .\photos
+.\run-cli.ps1 -v --seed 4212 -o .\collage.jpg .\photos
+.\run-web.ps1
+.\run-api.ps1
+```
+
+`run-web.ps1` reuses an up-to-date `dist/` and rebuilds it (wasm + Vite) when a source file is
+newer, so editing the React editor and re-running it is enough. It only serves the static build:
+the collage is laid out and rendered in the page by the wasm engine, so nothing is uploaded and no
+REST API is started. `run-api.ps1` serves that same web build next to `/api/*` whenever
+`apps/web/ui/dist` exists — that is the server's normal behaviour — so set `COLLAGE_STATIC_DIR`
+elsewhere if you want the API on its own.
+
+If Windows refuses to run them ("running scripts is disabled on this system"), call them through
+`powershell -ExecutionPolicy Bypass -File .\run-web.ps1`, or allow local scripts once with
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
+## Repository layout
+
+The repo is a Rust workspace plus an npm workspace, and the root package is the server entry point
+(so a bare `cargo run` starts the API and the browser editor together):
+
+```
+src/main.rs                  umbrella package: `cargo run` → API + web editor
+run-desktop-gui.ps1          Windows: run the desktop editor (release)
+run-cli.ps1                  Windows: run the headless exporter (release)
+run-web.ps1                  Windows: build + serve the browser editor (wasm, static)
+run-api.ps1                  Windows: run the REST API server (release)
+scripts/package-web.mjs      `npm run build` → deployment zip for the web app
+packages/
+  core/      collage-core       the engine: layout, options, crop maths, rendering, encoding
+  utils/     collage-utils      logging, filename and path helpers (native front-ends only)
+  ui/        @photo-collage/ui  React + TypeScript editor components (engine-agnostic)
+apps/
+  gui/       collage-gui        desktop editor      → binary `photo-collage`
+  cli/       collage-cli        headless exporter   → binary `photo-collage-cli`
+  api/       collage-api        actix-web REST API  → binary `collage-api`
+  web/
+    web-wasm/  collage-web-wasm wasm-bindgen bindings around the engine
+    ui/        @photo-collage/web  Vite app that loads the wasm and renders <CollageEditor/>
+```
+
+`packages/core` has no knowledge of windows, dialogs, HTTP or JavaScript, and compiles for native
+targets and `wasm32-unknown-unknown`. Photos reach the renderer through a `PhotoSource` (files,
+decoded uploads, or compressed browser bytes), which is what lets four front-ends share one
+pipeline. See [PLAN.md](PLAN.md) for the full design.
 
 ## Page formats
 
