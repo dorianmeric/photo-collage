@@ -603,7 +603,7 @@ impl CollageApp {
         let config = &options;
 
         let mut status = if photos.is_empty() {
-            Status::info("Select 6–12 photos to begin, then hover a photo for its action buttons.")
+            Status::info("Select 2–12 photos to begin, then hover a photo for its action buttons.")
                 .with_hint("⇄ swaps two photos, the magnifier zooms, the arrows move the photo, ↻ turns it 90°.")
         } else {
             Status::info(format!("Loading {} photo(s) …", photos.len()))
@@ -2317,7 +2317,7 @@ impl CollageApp {
         );
 
         for (index, line) in [
-            "…or click 'Select Photos' (6–12 images work best)",
+            "…or click 'Select Photos' (2–12 images work best)",
             "Hover a photo for its ⇄ / zoom / move / rotate buttons",
         ]
         .iter()
@@ -2515,7 +2515,7 @@ impl CollageApp {
             if ui
                 .add_enabled(!busy, egui::Button::new("Select Photos"))
                 .on_hover_text(
-                    "Choose 6–12 images (jpg, png, webp, tiff). Replaces the current set.",
+                    "Choose 2–12 images (jpg, png, webp, tiff). Replaces the current set.",
                 )
                 .clicked()
             {

@@ -116,7 +116,7 @@ fn parse_args() -> Result<Option<Startup>, String> {
 const HELP: &str = "\
 Usage: photo-collage [PHOTOS]... [-o PATH]
 
-PhotoCollage editor: turn 6-12 photos into a print-ready collage.
+PhotoCollage editor: turn 2-12 photos into a print-ready collage.
 
 Arguments:
   [PHOTOS]...     Photo files or folders to open in the editor

@@ -21,7 +21,12 @@ export interface CollageEditorProps {
   apiEndpoint?: string;
   /** Name shown in the toolbar's top-left corner. */
   title?: string;
+  /** Source repository, linked next to the version in the footer. */
+  repoUrl?: string;
 }
+
+/** Where the footer's link points unless a host application says otherwise. */
+const DEFAULT_REPO_URL = "https://github.com/dorianmeric/photo-collage";
 
 /** Image extensions the editor offers to the engine (folders can contain anything). */
 const IMAGE_EXTENSIONS = ["jpg", "jpeg", "png", "webp", "tif", "tiff"];
@@ -113,12 +118,17 @@ function download(blob: Blob, filename: string): void {
 function welcomeStatus(): Status {
   return {
     kind: "info",
-    text: "Select 6–12 photos to begin, then hover a photo for its action buttons.",
+    text: "Select 2–12 photos to begin, then hover or tap a photo for its action buttons.",
     hint: "⇄ swaps two photos, the magnifier zooms, the arrows move the photo, ↻ turns it 90°.",
   };
 }
 
-export function CollageEditor({ engine, apiEndpoint, title = "PhotoCollage" }: CollageEditorProps) {
+export function CollageEditor({
+  engine,
+  apiEndpoint,
+  title = "PhotoCollage",
+  repoUrl = DEFAULT_REPO_URL,
+}: CollageEditorProps) {
   const [snapshot, setSnapshot] = useState<Snapshot>(() => engine.snapshot());
   const [selected, setSelected] = useState<number | null>(null);
   const [status, setStatus] = useState<Status>(welcomeStatus);
@@ -377,7 +387,11 @@ export function CollageEditor({ engine, apiEndpoint, title = "PhotoCollage" }: C
       />
 
       <div className="pc-footer">
-        PhotoCollage {engine.version} · photos stay on your machine · in-browser engine
+        PhotoCollage {engine.version} ·{" "}
+        <a href={repoUrl} target="_blank" rel="noreferrer noopener" title="Source code on GitHub">
+          GitHub
+        </a>{" "}
+        · photos stay on your machine · in-browser engine
         {apiEndpoint ? (
           <>
             {" "}

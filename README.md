@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://rustup.rs/)
 [![Latest release](https://img.shields.io/github/v/release/dorianmeric/photo-collage.svg)](https://github.com/dorianmeric/photo-collage/releases)
 
-**A free, open-source collage maker that turns 6–12 photos into a print-ready photo collage, photo
+**A free, open-source collage maker that turns 2–12 photos into a print-ready photo collage, photo
 grid or mood board.** One engine, four ways to use it:
 
 | Front-end | What it is | Binary / output |
@@ -116,8 +116,7 @@ keeping the photos you already placed. ([full-quality webm](assets/new-layout.we
   600–1200 is for large-format printing. Anything above 600 warns about the memory and time.
 - **EXIF orientation respected** — phone photos are rotated upright before cropping, on every target.
 - **JPEG, PNG and AVIF** — JPEG carries the DPI tag printers use; PNG is lossless; AVIF is the
-  smallest by far. The desktop writes all three, the API writes all three, and the browser offers the
-  ones built into its module (JPEG and PNG in the default wasm build).
+  smallest by far. Every front-end writes all three, including the browser build.
 - **Tells you what it is doing** — a status bar, an activity log, and leveled stderr output on the
   CLI.
 - **Fast** — parallel decode on native targets; exports resample Lanczos3 from the original pixels,
@@ -204,7 +203,7 @@ API package.
 photo-collage photos/*.jpg
 ```
 
-1. **Select Photos** — pick 6–12 images (jpg, jpeg, png, webp, tif, tiff); a grid appears
+1. **Select Photos** — pick 2–12 images (jpg, jpeg, png, webp, tif, tiff); a grid appears
    immediately. You can also **drop files or folders onto the window** at any time.
 2. **Hover a photo** for the four buttons: **⇄** swap, **magnifier** zoom, **four-way arrow** pan,
    **↻** rotate 90°. The status bar names the result; Escape cancels; a rotation stays with the photo.
@@ -275,11 +274,15 @@ npm run preview    # serve the built site locally
 ```
 
 The web editor has the same gestures as the desktop: drop photos or folders, New Layout, Shuffle,
-format / orientation / border / margin / gap / PPI, the four hover buttons, click-to-swap, Delete,
+format / orientation / border / margin / gap / PPI, the four photo buttons, click-to-swap, Delete,
 border drags, page-edge drags into a free-form sheet, and Export (a direct download at the chosen
-PPI). The preview scales to fill the window (whichever axis is the limit), the toolbar carries the
-PhotoCollage brand, and the hover buttons stay put while you use them. Everything runs in the
-browser: the wasm module renders the page locally and nothing is uploaded.
+PPI, as JPEG, PNG or AVIF). The preview scales to fill the window (whichever axis is the limit), the
+toolbar carries the PhotoCollage brand, and the photo buttons stay put while you use them.
+Everything runs in the browser: the wasm module renders the page locally and nothing is uploaded.
+
+On a touch screen there is no hover, so **tapping a photo selects it and its four buttons appear on
+that photo** (with larger targets to suit a finger); tapping another photo selects that one, and
+swapping stays on the ⇄ button. The footer links the version to the source on GitHub.
 
 `apps/web/ui/dist` is a plain static folder — host it anywhere. The easiest way to try it is to let
 the API serve it:
@@ -483,11 +486,11 @@ which keeps the commit path a single `Layout::swap` call.
   into slivers.
 - Resizing overrides the automatic photo/slot aspect matching: cells keep their photo, so a border
   that makes a cell tall can leave a landscape photo in it (it is cropped, never stretched).
-- The layout is tuned for 6–12 photos; anything outside that range prints a warning.
-- The web build ships JPEG and PNG encoders; AVIF encoding lives in the native/API build (see
-  `packages/core`'s `avif` feature). AVIF is an *output* format only: `image` encodes it with a pure
-  Rust encoder but decoding AVIF inputs would need a C decoder, which this project deliberately does
-  not pull in.
+- The layout is tuned for 2–12 photos; anything outside that range prints a warning.
+- The web build ships the same three encoders as the native builds (JPEG, PNG and AVIF). AVIF is an
+  *output* format only: `image` encodes it with a pure Rust encoder but decoding AVIF inputs would
+  need a C decoder, which this project deliberately does not pull in. Dropping the AVIF encoder out
+  of a custom wasm build is a `default-features = false` away in `apps/web/web-wasm/Cargo.toml`.
 - The web build decodes photos at a maximum long edge of 4000 px per export tile to keep wasm memory
   bounded; the desktop and the API use the original pixels.
 - Exporting from the desktop always goes through the save dialog; `photo-collage-cli` replaces
@@ -502,7 +505,7 @@ which keeps the commit path a single `Layout::swap` call.
 ## FAQ
 
 **How do I make a photo collage for free?**
-Run the desktop app or open the web build, press *Select Photos*, pick 6–12 images and press *New
+Run the desktop app or open the web build, press *Select Photos*, pick 2–12 images and press *New
 Layout* until you like the arrangement. *Export…* writes a print-ready JPEG. No sign-up, no
 watermark, no limit.
 

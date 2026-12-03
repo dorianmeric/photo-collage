@@ -1,5 +1,5 @@
 /**
- * The four gesture icons.
+ * The gesture icons plus the empty-state plus.
  *
  * Same artwork as `assets/icons/*.svg` (Bootstrap Icons, MIT — see `assets/icons/LICENSE`), inlined
  * so `packages/ui` stays a self-contained npm package with no asset-copy step.
@@ -59,6 +59,18 @@ export function RotateIcon(props: IconProps) {
         d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2z"
       />
       <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466" />
+    </svg>
+  );
+}
+
+/** ＋ — the empty-state drop zone glyph, drawn as a bar so it never depends on font glyphs. */
+export function PlusIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden {...props}>
+      <path
+        fillRule="evenodd"
+        d="M8 2a.5.5 0 0 1 .5.5v5h5a.5.5 0 0 1 0 1h-5v5a.5.5 0 0 1-1 0v-5h-5a.5.5 0 0 1 0-1h5v-5A.5.5 0 0 1 8 2"
+      />
     </svg>
   );
 }

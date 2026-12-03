@@ -209,8 +209,9 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  /* Touch screens get a larger target; the strip sets the variable from the same geometry. */
+  width: var(--pc-icon-size, 26px);
+  height: var(--pc-icon-size, 26px);
   padding: 0;
   border: 0;
   border-radius: 6px;
@@ -221,6 +222,13 @@
 
 .pc-icon-btn:hover {
   background: rgba(255, 255, 255, 0.14);
+}
+
+/* A finger leaves :hover behind after a tap, which reads as a stuck highlight. */
+@media (hover: none) {
+  .pc-icon-btn:hover {
+    background: transparent;
+  }
 }
 
 .pc-icon-btn[data-active="true"] {
@@ -278,27 +286,51 @@
   position: absolute;
   inset: 0;
   display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 18px;
+  pointer-events: none;
+}
+
+/*
+ * The drop target is a card the size of the canvas, not of the window: it used to stretch to the whole
+ * stage, which on a wide monitor read as one enormous dotted square. It is capped so the plus and the
+ * caption stay together, and painted dark so it reads on a white *and* a black page.
+ */
+.pc-empty-zone {
+  display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 14px;
+  gap: 12px;
+  box-sizing: border-box;
+  width: min(76%, 320px);
+  height: min(76%, 320px);
+  padding: 18px;
   border: 2px dashed #4a4a52;
-  border-radius: 14px;
-  margin: 18px;
+  border-radius: 16px;
+  background: rgba(28, 28, 30, 0.92);
   color: var(--pc-muted);
-  pointer-events: none;
+  text-align: center;
+}
+
+.pc-empty-plus {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  color: var(--pc-accent);
 }
 
 .pc-empty h2 {
   margin: 0;
-  font-size: 19px;
+  font-size: 18px;
   font-weight: 600;
   color: var(--pc-ink);
 }
 
 .pc-empty p {
   margin: 0;
-  max-width: 380px;
+  max-width: 320px;
   text-align: center;
 }
 
@@ -306,7 +338,14 @@
   pointer-events: auto;
 }
 
-.pc-dropping .pc-empty,
+/* On a phone the card is narrow: keep the picture, the plus and the button, drop the paragraph. */
+@media (max-width: 540px), (max-height: 520px) {
+  .pc-empty p {
+    display: none;
+  }
+}
+
+.pc-dropping .pc-empty-zone,
 .pc-dropping .pc-canvas {
   border-color: var(--pc-green);
 }

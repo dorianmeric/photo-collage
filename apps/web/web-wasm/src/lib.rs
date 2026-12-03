@@ -255,7 +255,7 @@ impl Session {
             .ok_or_else(|| js_error(format!("unknown output `{output}`; use jpeg, png or avif")))?;
         if !format.is_available() {
             return Err(js_error(format!(
-                "this build cannot write {}; use jpeg or png",
+                "this build has no {} encoder; use one of jpeg, png or avif",
                 format.slug()
             )));
         }
@@ -636,6 +636,33 @@ mod tests {
         assert_eq!(catalogue["borders"].as_array().unwrap().len(), 2);
         assert_eq!(catalogue["defaults"]["dpi"], 300);
         assert!(catalogue["limits"]["dpi"][0].as_u64() == Some(72));
+        // The browser build offers every encoder it is compiled with: AVIF included.
+        let outputs: Vec<&str> = catalogue["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|output| output["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(outputs, ["jpeg", "png", "avif"]);
+    }
+
+    /// AVIF must be a real AVIF container in the browser build, not an error or JPEG bytes.
+    #[test]
+    fn render_writes_avif() {
+        let mut session = Session::new(r#"{"dpi":72,"seed":3}"#).unwrap();
+        let mut bytes = Vec::new();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([30, 200, 90]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        session.add_photo(&bytes).unwrap();
+        session.new_layout("3").unwrap();
+
+        let avif = session.render("avif").expect("avif should encode");
+        assert_eq!(&avif[4..8], b"ftyp", "missing the ISO-BMFF box header");
+        assert_eq!(&avif[8..12], b"avif", "not the AVIF brand");
     }
 
     /// The standalone crop helper agrees with the renderer's UV quad.

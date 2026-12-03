@@ -10,10 +10,10 @@
  *
  * | where | what happens |
  * | --- | --- |
- * | hover a cell | four buttons appear: swap, zoom, move, rotate |
+ * | hover or tap a cell | four buttons appear: swap, zoom, move, rotate |
  * | hover a border | it turns light blue; drag to re-flow the two sides |
  * | hover the page edge | the sheet can be dragged into a free-form size |
- * | click a photo, then another | swap them |
+ * | click a photo, then another | swap them (a mouse; a finger just selects, see below) |
  * | right-click a photo | reset framing / delete |
  * | Delete / Backspace | delete the selected photo |
  * | Escape | cancel the gesture in progress |
@@ -31,6 +31,8 @@ import {
 } from "react";
 
 import {
+  ICON_STRIP,
+  ICON_STRIP_TOUCH_SIZE,
   affineFromTriangles,
   borderColor,
   canvasPoint,
@@ -43,7 +45,7 @@ import {
   ratioForPointer,
   slotAt,
 } from "./geometry";
-import { MoveIcon, RotateIcon, SwapIcon, ZoomIcon } from "./icons";
+import { MoveIcon, PlusIcon, RotateIcon, SwapIcon, ZoomIcon } from "./icons";
 import type { DividerView, Engine, PageEdge, Rect, SlotView, Snapshot } from "./types";
 
 /** Severity of a status-bar message. */
@@ -127,6 +129,29 @@ function samePath(a: boolean[], b: boolean[]): boolean {
   return a.length === b.length && a.every((step, index) => step === b[index]);
 }
 
+/**
+ * True when the primary pointer is a finger (no hover, no precise cursor).
+ *
+ * Touch screens get the button strip from the *selection* and larger buttons; a mouse keeps the
+ * hover-driven strip it has always had. Re-evaluated when the browser reports a change, so a
+ * tablet switching between a finger and its trackpad behaves like the device in use.
+ */
+function useCoarsePointer(): boolean {
+  const query = "(pointer: coarse)";
+  const [coarse, setCoarse] = useState(
+    () => typeof window !== "undefined" && window.matchMedia?.(query).matches === true,
+  );
+  useEffect(() => {
+    const media = window.matchMedia?.(query);
+    if (!media) return;
+    const update = () => setCoarse(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  return coarse;
+}
+
 /** True when two hover targets are the same, so pointer moves inside one cell stay free of renders. */
 function sameHover(a: Hover, b: Hover): boolean {
   if (a === null || b === null) return a === b;
@@ -205,6 +230,8 @@ export function CanvasStage(props: CanvasStageProps) {
   const [gesture, setGesture] = useState<Gesture | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; slot: number } | null>(null);
   const [frame, setFrame] = useState({ width: 0, height: 0 });
+  const coarse = useCoarsePointer();
+  const iconSize = coarse ? ICON_STRIP_TOUCH_SIZE : ICON_STRIP.size;
 
   /** Update the hover target only when it actually changed (avoids repainting on every move). */
   const updateHover = useCallback((next: Hover) => {
@@ -617,7 +644,7 @@ export function CanvasStage(props: CanvasStageProps) {
       onSelect(null);
       return;
     }
-    if (selected !== null && selected !== pressed) {
+    if (selected !== null && selected !== pressed && !coarse) {
       engine.swap(selected, pressed);
       onSelect(null);
       onRefresh();
@@ -627,7 +654,8 @@ export function CanvasStage(props: CanvasStageProps) {
       });
       return;
     }
-    // Clicking the selected cell again clears the selection.
+    // Clicking the selected cell again clears the selection. On a touch screen every tap is a
+    // selection too: with no hover, swapping stays on the ⇄ button so the tap can open the toolbar.
     onSelect(selected === pressed ? null : pressed);
   };
 
@@ -797,23 +825,34 @@ export function CanvasStage(props: CanvasStageProps) {
 
   // ---------------------------------------------------------------- render
 
-  const hoveredSlot =
-    hover?.kind === "slot" ? snapshot.slots[hover.slot] ?? null : gesture?.kind === "swap"
-      ? snapshot.slots[gesture.source] ?? null
-      : null;
+  // Which cell's buttons to show. A gesture in progress wins (so the buttons stay put while a
+  // button is dragged). Then the input decides: a mouse gets the hovered cell and falls back to the
+  // selected one, while a finger (no hover) gets the selected cell — that tap is the only way to
+  // reach the toolbar on a phone.
+  const gestureSlot =
+    gesture?.kind === "swap"
+      ? snapshot.slots[gesture.source]
+      : gesture?.kind === "zoom" || gesture?.kind === "pan"
+        ? snapshot.slots[gesture.slot]
+        : undefined;
+  const hoverSlot = hover?.kind === "slot" ? snapshot.slots[hover.slot] : undefined;
+  const selectedSlot = selected !== null ? snapshot.slots[selected] : undefined;
+  const stripSlot =
+    gestureSlot ?? (coarse ? (selectedSlot ?? hoverSlot) : (hoverSlot ?? selectedSlot)) ?? null;
 
-  let stripStyle: CSSProperties | undefined;
-  if (hoveredSlot && !disabled) {
+  let stripStyle: (CSSProperties & Record<`--pc-${string}`, string | number>) | undefined;
+  if (stripSlot && !disabled) {
     const bounds = canvasRef.current?.getBoundingClientRect();
     if (bounds) {
       const cssScale = bounds.width / snapshot.canvas.width;
-      const strip = iconStripRect(hoveredSlot.rect, snapshot.canvas, cssScale);
+      const strip = iconStripRect(stripSlot.rect, snapshot.canvas, cssScale, iconSize);
       stripStyle = {
         position: "fixed",
         left: bounds.left + strip.x,
         top: bounds.top + strip.y,
         width: strip.w,
         height: strip.h,
+        "--pc-icon-size": `${iconSize}px`,
       };
     }
   }
@@ -872,7 +911,7 @@ export function CanvasStage(props: CanvasStageProps) {
           role="img"
         />
 
-        {hoveredSlot && stripStyle && !menu && (
+        {stripSlot && stripStyle && !menu && (
           <div
             className="pc-icon-strip"
             style={stripStyle}
@@ -884,7 +923,7 @@ export function CanvasStage(props: CanvasStageProps) {
               title="Swap with another photo — press, drag onto another photo, release"
               aria-label="Swap with another photo"
               data-active={gesture?.kind === "swap"}
-              onPointerDown={(event) => beginIconGesture(event, hoveredSlot, "swap")}
+              onPointerDown={(event) => beginIconGesture(event, stripSlot, "swap")}
             >
               <SwapIcon />
             </button>
@@ -894,7 +933,7 @@ export function CanvasStage(props: CanvasStageProps) {
               title="Zoom inside the frame — drag up or right to zoom in, down or left to zoom out"
               aria-label="Zoom inside the frame"
               data-active={gesture?.kind === "zoom"}
-              onPointerDown={(event) => beginIconGesture(event, hoveredSlot, "zoom")}
+              onPointerDown={(event) => beginIconGesture(event, stripSlot, "zoom")}
             >
               <ZoomIcon />
             </button>
@@ -904,7 +943,7 @@ export function CanvasStage(props: CanvasStageProps) {
               title="Move inside the frame"
               aria-label="Move inside the frame"
               data-active={gesture?.kind === "pan"}
-              onPointerDown={(event) => beginIconGesture(event, hoveredSlot, "pan")}
+              onPointerDown={(event) => beginIconGesture(event, stripSlot, "pan")}
             >
               <MoveIcon />
             </button>
@@ -914,7 +953,7 @@ export function CanvasStage(props: CanvasStageProps) {
               title="Turn 90° clockwise — the angle stays with the photo"
               aria-label="Turn 90 degrees clockwise"
               onClick={() => {
-                engine.rotate(hoveredSlot.slot);
+                engine.rotate(stripSlot.slot);
                 onRefresh();
                 onStatus({
                   kind: "success",
@@ -930,14 +969,17 @@ export function CanvasStage(props: CanvasStageProps) {
 
         {snapshot.slots.length === 0 && (
           <div className="pc-empty">
-            <h2>Drop images here</h2>
-            <p>
-              Add 6–12 photos and a grid appears immediately. Drop files or a folder onto the window
-              at any time to add more — nothing already placed is lost.
-            </p>
-            <button type="button" className="pc-btn pc-btn-primary" onClick={onOpenPicker}>
-              Select Photos
-            </button>
+            <div className="pc-empty-zone">
+              <PlusIcon className="pc-empty-plus" />
+              <h2>Drop images here</h2>
+              <p>
+                Add 2–12 photos and a grid appears immediately. Drop files or a folder onto the
+                window at any time to add more — nothing already placed is lost.
+              </p>
+              <button type="button" className="pc-btn pc-btn-primary" onClick={onOpenPicker}>
+                Select Photos
+              </button>
+            </div>
           </div>
         )}
       </div>

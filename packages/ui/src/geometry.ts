@@ -230,18 +230,23 @@ export function affineFromTriangles(
 /** Sizes (in CSS pixels) of the hovered-cell button strip. */
 export const ICON_STRIP = { size: 26, gap: 6, pad: 4 } as const;
 
+/** Button size used when the strip is driven by a finger instead of a mouse. */
+export const ICON_STRIP_TOUCH_SIZE = 34;
+
 /**
  * Where the hovered-cell buttons go: centred on the cell, kept inside the canvas.
  *
- * `cell` and `canvas` are in canvas pixels; `scale` converts to CSS pixels. Mirrors the desktop's
- * `icon_group_rect`, including the clamping that keeps the strip reachable on tiny cells.
+ * `cell` and `canvas` are in canvas pixels; `scale` converts to CSS pixels. `size` is the button
+ * edge in CSS pixels — touch screens pass a larger one. Mirrors the desktop's `icon_group_rect`,
+ * including the clamping that keeps the strip reachable on tiny cells.
  */
 export function iconStripRect(
   cell: Rect,
   canvas: { width: number; height: number },
   scale: number,
+  size: number = ICON_STRIP.size,
 ): Rect {
-  const { size, gap, pad } = ICON_STRIP;
+  const { gap, pad } = ICON_STRIP;
   const width = 4 * size + 3 * gap + 2 * pad;
   const height = size + 2 * pad;
   const centreX = (cell.x + cell.w / 2) * scale;

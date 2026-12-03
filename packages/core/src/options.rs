@@ -18,9 +18,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::layout::{self, Orientation, Page, PageFormat, PageSize};
 use crate::render::PageBorder;
 
-/// Photos fewer than this look sparse; more than the upper bound makes slivers. Used for the
-/// "that might not look great" advisories only — any non-zero count is technically supported.
-pub const COMFORTABLE_PHOTO_RANGE: std::ops::RangeInclusive<usize> = 6..=12;
+/// The photo counts the grid generator is tuned for. A single photo is not a collage, and more than
+/// the upper bound turns the cells into slivers. Used for the "that might not look great"
+/// advisories only — any non-zero count is technically supported.
+pub const COMFORTABLE_PHOTO_RANGE: std::ops::RangeInclusive<usize> = 2..=12;
 
 /// Lowest margin accepted, in millimetres.
 pub const MIN_MARGIN_MM: f32 = 0.0;
@@ -498,9 +499,10 @@ mod tests {
     fn warnings_match_the_old_thresholds() {
         let quiet = CollageOptions::default();
         assert!(quiet.warnings(8).is_empty(), "{:?}", quiet.warnings(8));
+        assert!(quiet.warnings(2).is_empty(), "{:?}", quiet.warnings(2));
         assert!(
             quiet
-                .warnings(2)
+                .warnings(1)
                 .iter()
                 .any(|warning| warning.contains("outside the recommended"))
         );
