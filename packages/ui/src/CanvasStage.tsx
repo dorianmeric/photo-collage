@@ -381,11 +381,17 @@ export function CanvasStage(props: CanvasStageProps) {
     }
 
     // Border highlight: the real gutter when it has thickness, otherwise the grab band.
+    //
+    // The divider is looked up in the *current* snapshot by its path, not taken from the gesture:
+    // the gesture remembers where the border was when the drag started, so painting from it left the
+    // blue band behind while the gutter (painted with the cells) moved with the pointer.
+    const liveDivider = (path: boolean[]) =>
+      snapshot.dividers.find((divider) => samePath(divider.path, path));
     const dividerTarget =
       gesture?.kind === "divider"
-        ? gesture.divider
+        ? (liveDivider(gesture.path) ?? gesture.divider)
         : hover?.kind === "divider"
-          ? snapshot.dividers.find((divider) => samePath(divider.path, hover.path))
+          ? liveDivider(hover.path)
           : undefined;
     if (dividerTarget) {
       const strip = dividerTarget.strip;
