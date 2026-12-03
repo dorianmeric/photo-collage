@@ -1,0 +1,106 @@
+name: Pages
+
+# The browser editor, published as a live demo at https://<owner>.github.io/<repo>/.
+#
+# This repo has GitHub Pages configured with "Source: GitHub Actions" (build_type=workflow), so
+# nothing is published from a branch: this workflow is the only thing that can update the site.
+# It therefore also needs no PAT and no deploy key — the OIDC token proves to Pages which ref is
+# deploying, and the `github-pages` environment's deployment branch/tag policy decides whether that
+# ref is allowed (currently `main` plus `v*` tags).
+#
+# Kept separate from release.yml on purpose: a demo deploy must never be able to fail, or be held
+# up by, a release. The trade-off is that a tagged release builds the wasm module twice — once here
+# for the site, once in release.yml for the downloadable zip.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+# One deployment at a time, and never kill one halfway: a main push landing during a release tag
+# should queue behind it rather than leave the site on a half-uploaded artifact.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+# Least privilege for this workflow alone: the release workflow's contents: write is not shared.
+permissions:
+  contents: read
+  pages: write # deploy to Pages
+  id-token: write # OIDC token proving which ref is deploying
+
+jobs:
+  build:
+    name: build site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same toolchain as release.yml's web job: the editor's engine is Rust compiled to wasm, and
+      # the React shell on top of it is bundled by Vite.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      # `build:site`, not `build`: the full script also writes the versioned deployment zip that
+      # release.yml attaches to a release. Pages wants the directory itself, so skip the zip.
+      - name: Build the static site
+        run: npm run build:site
+
+      # Fail here rather than publish a blank page. Pages serves project sites from a subpath, so
+      # the relative `./assets/` URLs Vite emits (base: "./") are load-bearing — an absolute
+      # `/assets/` would 404 at https://<owner>.github.io/<repo>/.
+      - name: Check the build is a complete, subpath-safe site
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="apps/web/ui/dist"
+          if [ ! -f "$D/index.html" ]; then
+            echo "::error::$D has no index.html"
+            exit 1
+          fi
+          for f in "$D"/assets/*.js "$D"/assets/*.wasm; do
+            if [ ! -f "$f" ]; then
+              echo "::error::missing $f — the page would load without the editor"
+              exit 1
+            fi
+          done
+          # `case`, not grep: no pipe for pipefail to trip on and no `grep -q` (see release.yml).
+          case "$(cat "$D/index.html")" in
+            *'./assets/'*) ;;
+            *)
+              echo "::error::$D/index.html does not use relative ./assets/ URLs; that breaks on project pages"
+              exit 1
+              ;;
+          esac
+          ls -lR "$D"
+
+      # The artifact is what `deploy-pages` picks up (name: github-pages, an internal tar.gz); it is
+      # kept for a day and the site is served from the deployment, not from the artifact.
+      - name: Upload the site for Pages
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: apps/web/ui/dist
+
+  deploy:
+    name: deploy
+    needs: [build]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

@@ -345,44 +345,6 @@ jobs:
           path: out/*
           if-no-files-found: error
 
-      # GitHub Pages serves the `web-demo` branch verbatim, so the root of that branch *is* the
-      # dist folder: index.html plus assets/, and nothing else — no README, no .gitignore, no
-      # leftover from an older build. Point Pages at this branch (root) and the demo tracks every
-      # release. Careful: `git push` here uses the job token, which never triggers workflows, so
-      # this cannot loop back into the release.
-      - name: Publish to the web-demo branch (GitHub Pages)
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          VERSION="${{ steps.vars.outputs.version }}"
-          SRC="apps/web/ui/dist"
-          if [ ! -f "$SRC/index.html" ]; then
-            echo "::error::no $SRC/index.html to publish"
-            exit 1
-          fi
-
-          # Build the branch in a throwaway repo rather than with `git checkout --orphan` in the
-          # checkout: `dist/` is gitignored on main and the orphan dance would drag the whole
-          # working tree into the index. A fresh repo can only contain what is copied into it,
-          # which is what keeps the published tree exactly `index.html` + `assets/`.
-          STAGE="$(mktemp -d)"
-          cp -R "$SRC"/. "$STAGE"/
-          cd "$STAGE"
-          git init -q -b web-demo
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -q -m "web-demo: static build of the browser editor (v${VERSION})"
-
-          # Ship the tree, not the history: every release carries a ~2.5 MB .wasm module, and the
-          # demo branch only ever needs the current build.
-          git push --force \
-            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-            HEAD:refs/heads/web-demo
-
   release:
     name: publish release
     needs: [build, api, web]
