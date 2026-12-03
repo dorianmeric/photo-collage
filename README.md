@@ -34,12 +34,12 @@ portrait or landscape — or drag the edge of the paper to any size you like.
 
 ## Screenshots & demos
 
+### Web (WASM)
 **Live in the browser:** **[dorianmeric.github.io/photo-collage](https://dorianmeric.github.io/photo-collage/)**
-— the same editor compiled to WebAssembly. Nothing to install, and nothing is uploaded: the wasm
-module lays the page out and renders it inside the tab. It is rebuilt and published by
-[`.github/workflows/pages.yml`](.github/workflows/pages.yml) on every push to `main` and on every
-release tag.
+— the same editor compiled to WebAssembly (WASM). Nothing to install, and nothing is uploaded: the wasm
+module lays the page out and renders it inside the tab.
 
+### Desktop (GUI)
 The desktop app with ten photos on an A4 portrait page:
 
 ![PhotoCollage showing ten photos arranged in an A4 portrait collage](assets/screenshot.png)
