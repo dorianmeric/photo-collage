@@ -12,6 +12,7 @@ use collage_core::options::{CollageOptions, PageMm};
 use collage_core::render::OutputFormat;
 use futures_util::StreamExt;
 
+use crate::gate::UploadReservation;
 use crate::routes::ApiError;
 
 /// Everything a collage request carries, before any pixels are decoded.
@@ -29,6 +30,8 @@ pub struct UploadedCollage {
     pub rotations: Vec<Rotation>,
     /// Optional pre-edited layout (slots, assignment, framing and split tree).
     pub layout: Option<Layout>,
+    /// The server-wide share of buffered upload this request holds; released when it is dropped.
+    pub reservation: UploadReservation,
 }
 
 impl Default for UploadedCollage {
@@ -40,6 +43,58 @@ impl Default for UploadedCollage {
             output_explicit: false,
             rotations: Vec::new(),
             layout: None,
+            reservation: UploadReservation::default(),
+        }
+    }
+}
+
+/// Caps applied while reading an upload.
+///
+/// # Why
+/// `actix_multipart::Multipart` is a bare stream: it does **not** consult `web::PayloadConfig`, and
+/// nothing else in actix-web limits a request body by default. A server that reads parts into
+/// memory therefore has to count the bytes itself, or a single chunked request can fill all of RAM.
+///
+/// # How to use
+/// ```ignore
+/// let limits = UploadLimits::from(&config);
+/// let request = multipart::parse(payload, limits).await?;
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct UploadLimits {
+    /// Largest number of photos in one collage.
+    pub max_photos: usize,
+    /// Largest total body, in bytes (all parts, headers included).
+    pub max_body_bytes: usize,
+    /// Largest single photo part, in bytes.
+    pub max_part_bytes: usize,
+    /// Largest text field, in bytes. A layout JSON is a few kilobytes; 256 KB is generous.
+    pub max_field_bytes: usize,
+    /// Largest number of parts, so a request cannot spend its budget on headers alone.
+    pub max_parts: usize,
+}
+
+impl Default for UploadLimits {
+    fn default() -> Self {
+        Self {
+            max_photos: 40,
+            max_body_bytes: 64 * 1024 * 1024,
+            max_part_bytes: 64 * 1024 * 1024,
+            max_field_bytes: 256 * 1024,
+            max_parts: 40 + 32,
+        }
+    }
+}
+
+impl UploadLimits {
+    /// The limits a running server uses.
+    pub fn from(config: &crate::ApiConfig) -> Self {
+        Self {
+            max_photos: config.max_photos,
+            max_body_bytes: config.max_upload_bytes,
+            max_part_bytes: config.max_upload_bytes,
+            max_field_bytes: 256 * 1024,
+            max_parts: config.max_photos + 32,
         }
     }
 }
@@ -51,20 +106,44 @@ impl Default for UploadedCollage {
 /// defaults are the engine's defaults (A4 portrait, white, 4 mm/4 mm, 300 PPI, random seed), so an
 /// empty form still renders a usable page.
 ///
+/// Every byte is counted as it arrives: the total of all part payloads, each photo part and each
+/// text field are all capped, and the number of parts is capped too (multipart framing is bounded by
+/// the part limit rather than by the byte counter). Exceeding any of them fails the request before
+/// more memory is committed, which is what keeps an untrusted upload from exhausting the server.
+///
 /// # How to use
 /// ```ignore
-/// let request = multipart::parse(payload, 40).await?;
+/// let request = multipart::parse(payload, UploadLimits::default(), budget.clone()).await?;
 /// ```
 ///
 /// # Output
-/// The parsed request, or an [`ApiError`] naming the offending field (400) or a body that carries
-/// more photos than allowed (422).
-pub async fn parse(mut payload: Multipart, max_photos: usize) -> Result<UploadedCollage, ApiError> {
-    let mut request = UploadedCollage::default();
+/// The parsed request, or an [`ApiError`] naming the offending field (400), a body or field that is
+/// too large (413), a body that carries more photos than allowed (422) or a server that is already
+/// holding as much upload as it will (503).
+pub async fn parse(
+    mut payload: Multipart,
+    limits: UploadLimits,
+    budget: std::sync::Arc<crate::gate::UploadBudget>,
+) -> Result<UploadedCollage, ApiError> {
+    let mut request = UploadedCollage {
+        reservation: UploadReservation::new(budget),
+        ..UploadedCollage::default()
+    };
     let mut page_width: Option<f32> = None;
     let mut page_height: Option<f32> = None;
+    let mut total_bytes = 0usize;
+    let mut parts = 0usize;
 
     while let Some(part) = payload.next().await {
+        parts += 1;
+        if parts > limits.max_parts {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("the request has more than {} parts", limits.max_parts),
+            )
+            .with_hint("send one `photo` part per photo plus the settings fields"));
+        }
+
         let mut field = part.map_err(|err| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -73,6 +152,13 @@ pub async fn parse(mut payload: Multipart, max_photos: usize) -> Result<Uploaded
             .with_hint("send a multipart/form-data body with `photo` parts and text fields")
         })?;
         let name = field.name().unwrap_or_default().to_string();
+        let is_photo = matches!(name.as_str(), "photo" | "photos" | "image" | "images");
+        let part_cap = if is_photo {
+            limits.max_part_bytes
+        } else {
+            limits.max_field_bytes
+        };
+
         let mut bytes = Vec::new();
         while let Some(chunk) = field.next().await {
             let chunk = chunk.map_err(|err| {
@@ -81,15 +167,35 @@ pub async fn parse(mut payload: Multipart, max_photos: usize) -> Result<Uploaded
                     format!("cannot read the `{name}` part ({err})"),
                 )
             })?;
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > limits.max_body_bytes {
+                return Err(body_too_large(limits));
+            }
+            if bytes.len().saturating_add(chunk.len()) > part_cap {
+                return Err(if is_photo {
+                    body_too_large(limits)
+                } else {
+                    field_too_large(&name, limits)
+                });
+            }
+            // Ask the server-wide budget before committing the memory: a flood of uploads must not
+            // each buffer their photos while waiting for a render slot.
+            if !request.reservation.grow(chunk.len() as u64) {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the server is already holding as many uploads as it will",
+                )
+                .with_hint("retry in a moment; an operator can raise COLLAGE_MAX_BUFFERED_MB"));
+            }
             bytes.extend_from_slice(&chunk);
         }
 
         // Photos stay binary; everything else is a small UTF-8 text field.
-        if matches!(name.as_str(), "photo" | "photos" | "image" | "images") {
-            if request.photos.len() >= max_photos {
+        if is_photo {
+            if request.photos.len() >= limits.max_photos {
                 return Err(ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("too many photos (the limit is {max_photos})"),
+                    format!("too many photos (the limit is {})", limits.max_photos),
                 )
                 .with_hint("split the request into several collages, or render locally"));
             }
@@ -229,4 +335,30 @@ where
             format!("`{field}` must be a number (got `{text}`)"),
         )
     })
+}
+
+/// The body (or one of its photos) is over the server's limit.
+fn body_too_large(limits: UploadLimits) -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "the upload is larger than the {} MB this server accepts",
+            limits.max_body_bytes / (1024 * 1024)
+        ),
+    )
+    .with_hint("send fewer or smaller photos; an operator can raise COLLAGE_MAX_UPLOAD_MB")
+}
+
+/// A text field is over the server's limit.
+fn field_too_large(name: &str, limits: UploadLimits) -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "the `{name}` field is larger than the {} KB this server accepts",
+            limits.max_field_bytes / 1024
+        ),
+    )
+    .with_hint(
+        "fields are a few characters each; only `layout` is bigger, and it is a few kilobytes",
+    )
 }

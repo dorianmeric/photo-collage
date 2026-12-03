@@ -11,19 +11,19 @@ use actix_multipart::Multipart;
 use actix_web::http::StatusCode;
 use actix_web::{HttpRequest, HttpResponse, ResponseError, web};
 use collage_core::layout::{
-    self, Layout, MAX_DPI, MAX_PAGE_MM, MIN_DPI, MIN_PAGE_MM, Orientation, PageFormat, Rotation,
+    self, MAX_DPI, MAX_PAGE_MM, MIN_DPI, MIN_PAGE_MM, Orientation, PageFormat, Rotation,
 };
 use collage_core::options::{
     CollageOptions, MAX_GAP_MM, MAX_MARGIN_MM, MIN_MARGIN_MM, OptionsError,
 };
 use collage_core::render::{self, OutputFormat, PageBorder};
-use collage_core::source::{self, MemorySource};
+use collage_core::source::{self, DecodeLimits, MemorySource};
 use log::{info, warn};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::ApiConfig;
-use crate::multipart::{self, UploadedCollage};
+use crate::multipart::{self, UploadLimits, UploadedCollage};
 
 /// An HTTP problem with a status, a message and (usually) a way out.
 #[derive(Debug)]
@@ -71,10 +71,14 @@ impl ResponseError for ApiError {
     }
 
     fn error_response(&self) -> HttpResponse {
-        HttpResponse::build(self.status).json(json!({
-            "error": self.message,
-            "hints": self.hints,
-        }))
+        HttpResponse::build(self.status)
+            // An error repeats the caller's settings and a rendered page is made of their photos:
+            // neither belongs in a shared cache.
+            .insert_header(("Cache-Control", "no-store"))
+            .json(json!({
+                "error": self.message,
+                "hints": self.hints,
+            }))
     }
 }
 
@@ -200,6 +204,9 @@ pub async fn options(state: web::Data<ApiConfig>) -> HttpResponse {
         "server": {
             "max_upload_mb": state.max_upload_bytes / (1024 * 1024),
             "max_photos": state.max_photos,
+            "max_canvas_mb": state.max_canvas_bytes / (1024 * 1024),
+            "max_decoded_mb": state.max_decoded_bytes / (1024 * 1024),
+            "max_buffered_mb": state.upload_budget.limit() / (1024 * 1024),
         },
     }))
 }
@@ -277,7 +284,34 @@ pub async fn collage(
     state: web::Data<ApiConfig>,
 ) -> Result<HttpResponse, ApiError> {
     let started = Instant::now();
-    let mut upload = multipart::parse(payload, state.max_photos).await?;
+    let config = state.get_ref().clone();
+
+    // Reading the body is bounded by a deadline as well as by size: a client that sends a `photo`
+    // part one byte at a time must not keep a worker busy indefinitely.
+    let mut upload = match actix_web::rt::time::timeout(
+        config.upload_timeout,
+        multipart::parse(
+            payload,
+            UploadLimits::from(&config),
+            config.upload_budget.clone(),
+        ),
+    )
+    .await
+    {
+        Ok(parsed) => parsed?,
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                format!(
+                    "the upload did not arrive within {} s",
+                    config.upload_timeout.as_secs()
+                ),
+            )
+            .with_hint(
+                "send smaller photos, or ask the operator to raise COLLAGE_UPLOAD_TIMEOUT",
+            ));
+        }
+    };
 
     // `Accept: image/png` picks the container when the form did not say `output=…`.
     if !upload.output_explicit {
@@ -290,7 +324,6 @@ pub async fn collage(
     let photo_count = upload.photos.len();
     let seed_requested = upload.options.seed;
 
-    let config = state.get_ref().clone();
     let rendered = actix_web::rt::task::spawn_blocking(move || render_request(upload, &config))
         .await
         .map_err(|error| ApiError::internal(format!("the render task failed ({error})")))??;
@@ -330,6 +363,8 @@ pub async fn collage(
     response.insert_header(("X-Collage-Dpi", rendered.dpi.to_string()));
     response.insert_header(("X-Collage-Photos", photo_count.to_string()));
     response.insert_header(("X-Collage-Skipped", rendered.failures.len().to_string()));
+    // The response is a rendered page made of the caller's photos: never cache it anywhere shared.
+    response.insert_header(("Cache-Control", "no-store"));
     Ok(response.body(rendered.bytes))
 }
 
@@ -352,14 +387,64 @@ struct Rendered {
 fn render_request(upload: UploadedCollage, config: &ApiConfig) -> Result<Rendered, ApiError> {
     upload.options.validate()?;
 
+    // Cheap checks first: a request that cannot be rendered must not take a render slot.
+    let canvas = upload.options.canvas_px();
+    let page_bytes = ApiConfig::canvas_bytes(canvas);
+    if page_bytes > config.max_canvas_bytes {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "a {}×{} px page needs {} MB of pixels; this server renders at most {} MB",
+                canvas.0,
+                canvas.1,
+                page_bytes / (1024 * 1024),
+                config.max_canvas_bytes / (1024 * 1024)
+            ),
+        )
+        .with_hint(
+            "lower the dpi or pick a smaller format; an operator can raise COLLAGE_MAX_CANVAS_MB",
+        ));
+    }
+
+    // One render at a time (per CPU, by default): the page buffer, the decoder and the encoder all
+    // scale with the request, so unbounded parallelism is a memory bomb of its own.
+    let _slot = config
+        .render_gate
+        .acquire(config.render_wait)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the server is busy rendering other collages",
+            )
+            .with_hint("retry in a moment; an operator can raise COLLAGE_MAX_RENDERS")
+        })?;
+
     // Decode every upload once (EXIF applied). A photo that cannot be read fails the request: the
     // layout indices must keep matching the photo list, otherwise an edited `layout` would silently
     // paint the wrong photos into the wrong cells.
+    //
+    // The decoder is bounded twice over: per photo by `photo_limits`, and across the request by the
+    // running total, so neither a decompression bomb nor forty large photos can exhaust memory.
+    let photo_limits = DecodeLimits::new(source::MAX_PHOTO_SIDE, config.max_decoded_bytes);
     let mut images = Vec::with_capacity(upload.photos.len());
     let mut aspects = Vec::with_capacity(upload.photos.len());
+    let mut decoded_bytes = 0u64;
     for (index, bytes) in upload.photos.iter().enumerate() {
-        match source::decode_bytes(bytes, None) {
+        match source::decode_bytes_with_limits(bytes, None, photo_limits) {
             Ok(image) => {
+                decoded_bytes = decoded_bytes.saturating_add(source::decoded_bytes(&image));
+                if decoded_bytes > config.max_decoded_bytes {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!(
+                            "the photos decode to more than the {} MB this server holds in memory",
+                            config.max_decoded_bytes / (1024 * 1024)
+                        ),
+                    )
+                    .with_hint(
+                        "send fewer or smaller photos; an operator can raise COLLAGE_MAX_DECODED_MB",
+                    ));
+                }
                 aspects.push(source::aspect_of(&image));
                 images.push(image);
             }
@@ -369,7 +454,7 @@ fn render_request(upload: UploadedCollage, config: &ApiConfig) -> Result<Rendere
                     format!("photo {} could not be read: {reason}", index + 1),
                 )
                 .with_hint(
-                    "use ordinary JPEG/PNG/WebP/TIFF files; RAW files such as .cr2/.nef are not supported",
+                    "use ordinary JPEG/PNG/WebP/TIFF files up to 20000 px per side; RAW files such as .cr2/.nef are not supported",
                 ));
             }
         }
@@ -401,7 +486,14 @@ fn render_request(upload: UploadedCollage, config: &ApiConfig) -> Result<Rendere
     // Either reuse an edited grid or build one from the seed.
     let (layout, seed) = match &upload.layout {
         Some(layout) => {
-            validate_layout(layout, aspects.len())?;
+            // A layout is the one place where a client can name buffer sizes directly, so it is
+            // checked against the page and the photo list before anything is allocated.
+            layout
+                .validate_against(canvas, aspects.len())
+                .map_err(|reason| {
+                    ApiError::new(StatusCode::BAD_REQUEST, reason)
+                        .with_hint("POST /api/layout returns a layout this endpoint accepts")
+                })?;
             (layout.clone(), upload.options.seed.unwrap_or_default())
         }
         None => collage_core::compute_layout(&upload.options, &aspects)?,
@@ -430,42 +522,6 @@ fn render_request(upload: UploadedCollage, config: &ApiConfig) -> Result<Rendere
         failures: outcome.failures,
         warnings: upload.options.warnings(aspects.len()),
     })
-}
-
-/// Check that a client-supplied layout can be applied to this many photos.
-fn validate_layout(layout: &Layout, photos: usize) -> Result<(), ApiError> {
-    let cells = layout.slots.len();
-    if cells == 0 {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "`layout` has no cells",
-        ));
-    }
-    if layout.assignment.len() != cells || layout.crop.len() != cells {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "`layout` is inconsistent: {} slots, {} assignments, {} crops",
-                cells,
-                layout.assignment.len(),
-                layout.crop.len()
-            ),
-        )
-        .with_hint("slots, assignment and crop must all have the same length"));
-    }
-    if let Some(bad) = layout.assignment.iter().find(|photo| **photo >= photos) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            format!("`layout` refers to photo {bad}, but only {photos} photo(s) were uploaded"),
-        ));
-    }
-    if cells > 200 {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            format!("`layout` has {cells} cells; 200 is the maximum"),
-        ));
-    }
-    Ok(())
 }
 
 /// Pick the output container from an `Accept` header, keeping `current` when nothing matches.
@@ -506,22 +562,14 @@ mod tests {
         );
     }
 
-    /// A layout that does not match the photo list is refused with an explanation.
+    /// The canvas cap is what a page has to fit into: RGB, no channel padding.
     #[test]
-    fn inconsistent_layouts_are_rejected() {
-        let mut layout = Layout::default();
-        assert!(validate_layout(&layout, 1).is_err());
-
-        layout.slots = vec![collage_core::layout::Slot {
-            x: 0,
-            y: 0,
-            w: 10,
-            h: 10,
-        }];
-        layout.assignment = vec![0];
-        layout.crop = vec![Default::default()];
-        assert!(validate_layout(&layout, 1).is_ok());
-        assert!(validate_layout(&layout, 0).is_err());
-        assert!(validate_layout(&layout, 1).is_ok());
+    fn canvas_bytes_counts_rgb_pixels() {
+        assert_eq!(ApiConfig::canvas_bytes((2480, 3508)), 2480 * 3508 * 3);
+        assert_eq!(
+            ApiConfig::canvas_bytes((2480, 3508)),
+            26_099_520,
+            "A4 at 300 PPI is ~26 MB of pixels"
+        );
     }
 }

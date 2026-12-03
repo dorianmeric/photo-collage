@@ -22,7 +22,7 @@
 use collage_core::layout::{self, Crop, Layout, Orientation, Page, PageFormat, Rotation};
 use collage_core::options::{CollageOptions, PageMm};
 use collage_core::render::{self, OutputFormat, PageBorder};
-use collage_core::source::{self, BytesSource};
+use collage_core::source::{self, BytesSource, DecodeLimits};
 use serde_json::json;
 use wasm_bindgen::prelude::*;
 
@@ -33,6 +33,13 @@ use wasm_bindgen::prelude::*;
 /// far below what a phone camera produces, which keeps a twelve-photo export from exhausting the
 /// wasm heap.
 const MAX_DECODE_EDGE: u32 = 4000;
+
+/// Decode budget for the browser build, in bytes of decoded pixels.
+///
+/// The wasm heap is small and a failed allocation aborts the module instead of failing the export,
+/// so a photo that would not fit is refused by the decoder instead. 384 MB covers a 48-megapixel
+/// phone photo (the common case) with room for the decoders' working buffers.
+const MAX_DECODE_BYTES: u64 = 384 * 1024 * 1024;
 
 /// One browser editing session: photos, options and the live layout.
 #[wasm_bindgen]
@@ -86,7 +93,17 @@ impl Session {
     /// # Output
     /// A fresh snapshot, or a reason why the file is not a usable photo.
     pub fn add_photo(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
-        let aspect = source::probe_aspect_bytes(bytes).map_err(js_error)?;
+        // The header is all that is read here; the decode budget is only spent at export time. A
+        // photo that is too large is refused now, so the editor never promises an export it cannot
+        // finish.
+        let (width, height) = source::probe_oriented_size_bytes(bytes).map_err(js_error)?;
+        if width > source::MAX_PHOTO_SIDE || height > source::MAX_PHOTO_SIDE {
+            return Err(js_error(format!(
+                "this photo is {width}×{height} px; the browser editor accepts up to {} px per side",
+                source::MAX_PHOTO_SIDE
+            )));
+        }
+        let aspect = width as f32 / height.max(1) as f32;
         self.photos.push(bytes.to_vec());
         self.aspects.push(aspect);
         self.rotations.push(Rotation::UPRIGHT);
@@ -265,7 +282,11 @@ impl Session {
             ));
         }
 
-        let source = BytesSource::new(&self.photos, Some(MAX_DECODE_EDGE));
+        let source = BytesSource::with_limits(
+            &self.photos,
+            Some(MAX_DECODE_EDGE),
+            DecodeLimits::new(source::MAX_PHOTO_SIDE, MAX_DECODE_BYTES),
+        );
         let jobs = render::jobs_for(&self.layout, &self.rotations);
         let outcome = render::render_collage(
             &jobs,

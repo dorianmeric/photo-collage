@@ -5,8 +5,11 @@
 
 use actix_web::http::StatusCode;
 use actix_web::test;
+use collage_api::gate::{RenderGate, UploadBudget};
 use collage_api::{ApiConfig, build_app};
 use image::{Rgb, RgbImage};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// A small in-memory PNG (one solid colour) usable as an upload.
 fn png(width: u32, height: u32, colour: [u8; 3]) -> Vec<u8> {
@@ -52,6 +55,9 @@ fn test_config() -> ApiConfig {
         max_upload_bytes: 32 * 1024 * 1024,
         max_photos: 12,
         static_dir: None,
+        // Tests must never wait a minute for a render slot.
+        render_wait: Duration::from_millis(100),
+        ..ApiConfig::default()
     }
 }
 
@@ -384,4 +390,293 @@ async fn a_half_removed_build_is_not_served() {
     assert!(String::from_utf8_lossy(&body).contains("npm run build"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- hardening
+
+/// Build a POST to `/api/collage` from a multipart body (a macro so the test does not have to name
+/// `actix_http::Request`, which is not a declared dependency of this crate).
+macro_rules! collage_request {
+    ($content_type:expr, $body:expr) => {
+        test::TestRequest::post()
+            .uri("/api/collage")
+            .insert_header(("Content-Type", $content_type))
+            .set_payload($body)
+            .to_request()
+    };
+}
+
+/// Every response carries the hardening headers, including the CSP the editor needs.
+#[actix_web::test]
+async fn security_headers_are_present() {
+    let app = test::init_service(build_app(test_config())).await;
+    for uri in ["/healthz", "/api/options"] {
+        let request = test::TestRequest::get().uri(uri).to_request();
+        let response = test::call_service(&app, request).await;
+        let headers = response.headers();
+        assert_eq!(
+            headers.get("x-content-type-options").unwrap(),
+            "nosniff",
+            "{uri}"
+        );
+        assert_eq!(
+            headers.get("x-frame-options").unwrap(),
+            "SAMEORIGIN",
+            "{uri}"
+        );
+        assert_eq!(
+            headers.get("referrer-policy").unwrap(),
+            "no-referrer",
+            "{uri}"
+        );
+        let csp = headers
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"), "{csp}");
+        assert!(
+            csp.contains("wasm-unsafe-eval"),
+            "the CSP must allow WebAssembly: {csp}"
+        );
+        assert!(csp.contains("object-src 'none'"), "{csp}");
+    }
+}
+
+/// A body larger than `max_upload_bytes` is refused with 413 instead of being buffered.
+#[actix_web::test]
+async fn an_oversized_body_is_refused() {
+    let photo = png(120, 80, [1, 2, 3]);
+    let (content_type, body) = multipart_body(&[photo.clone()], &[("dpi", "80")]);
+    let mut config = test_config();
+    // One byte short of the photo itself, so the streamed total must trip the limit.
+    config.max_upload_bytes = photo.len() - 1;
+    let app = test::init_service(build_app(config)).await;
+
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(
+        body["error"].as_str().unwrap().contains("larger than"),
+        "{body}"
+    );
+}
+
+/// A text field larger than the field limit is refused (a layout never needs 256 KB).
+#[actix_web::test]
+async fn an_oversized_field_is_refused() {
+    let huge = "x".repeat(300 * 1024);
+    let (content_type, body) = multipart_body(&[png(40, 40, [1, 2, 3])], &[("layout", &huge)]);
+    let app = test::init_service(build_app(test_config())).await;
+
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(body["error"].as_str().unwrap().contains("layout"), "{body}");
+}
+
+/// A request with more parts than the limit is refused, so headers alone cannot burn CPU.
+#[actix_web::test]
+async fn too_many_parts_are_refused() {
+    let fields: Vec<(&str, &str)> = (0..64).map(|_| ("dpi", "80")).collect();
+    let (content_type, body) = multipart_body(&[png(40, 40, [1, 2, 3])], &fields);
+    let app = test::init_service(build_app(test_config())).await;
+
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(body["error"].as_str().unwrap().contains("parts"), "{body}");
+}
+
+/// A page that would need gigabytes of pixels is refused before anything is allocated.
+#[actix_web::test]
+async fn an_oversized_page_is_refused() {
+    let (content_type, body) = multipart_body(
+        &[png(40, 40, [1, 2, 3])],
+        &[
+            // 594 mm is the largest page the engine accepts; at 1200 PPI that is ~2.4 GB of pixels.
+            ("page_width_mm", "594"),
+            ("page_height_mm", "594"),
+            ("dpi", "1200"),
+        ],
+    );
+    let app = test::init_service(build_app(test_config())).await;
+
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(body["error"].as_str().unwrap().contains("MB"), "{body}");
+    assert!(
+        body["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hint| hint.as_str().unwrap().contains("COLLAGE_MAX_CANVAS_MB")),
+        "{body}"
+    );
+}
+
+/// A photo with an absurd side is refused from its header, before its pixels are decoded.
+#[actix_web::test]
+async fn an_absurdly_wide_photo_is_refused() {
+    // 25 000 px wide is one solid-colour row: cheap to build, and past the 20 000 px limit.
+    let (content_type, body) = multipart_body(&[png(25_000, 1, [1, 2, 3])], &[("dpi", "80")]);
+    let app = test::init_service(build_app(test_config())).await;
+
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(
+        body["error"].as_str().unwrap().contains("per side"),
+        "{body}"
+    );
+}
+
+/// Photos that together decode to more than the budget are refused.
+#[actix_web::test]
+async fn the_decoded_photo_budget_is_enforced() {
+    let mut config = test_config();
+    // A single 1000 × 1000 RGB photo is ~3 MB once decoded.
+    config.max_decoded_bytes = 1024 * 1024;
+    let app = test::init_service(build_app(config)).await;
+    let (content_type, body) = multipart_body(&[png(1000, 1000, [1, 2, 3])], &[("dpi", "72")]);
+
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    let message = body["error"].as_str().unwrap();
+    assert!(
+        message.contains("MB") || message.contains("limit"),
+        "{message}"
+    );
+}
+
+/// A client-supplied layout cannot name a buffer bigger than the page.
+#[actix_web::test]
+async fn a_hostile_layout_is_refused() {
+    let hostile = serde_json::json!({
+        "slots": [{"x": 0, "y": 0, "w": 4_294_967_295u32, "h": 4_294_967_295u32}],
+        "assignment": [0],
+        "crop": [{"zoom": 1.0, "pan": [0.5, 0.5]}],
+        "tree": null
+    });
+    let (content_type, body) = multipart_body(
+        &[png(40, 40, [1, 2, 3])],
+        &[("dpi", "72"), ("layout", &hostile.to_string())],
+    );
+    let app = test::init_service(build_app(test_config())).await;
+
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(
+        body["error"].as_str().unwrap().contains("outside the"),
+        "{body}"
+    );
+}
+
+/// Renders are capped: a saturated gate answers 503 instead of queueing forever.
+#[actix_web::test]
+async fn a_busy_server_answers_503() {
+    let mut config = test_config();
+    config.render_gate = Arc::new(RenderGate::new(1));
+    config.render_wait = Duration::from_millis(50);
+    let gate = config.render_gate.clone();
+    let app = test::init_service(build_app(config)).await;
+
+    // Hold the only slot while the request arrives.
+    let held = gate
+        .acquire(Duration::from_millis(0))
+        .expect("the only slot");
+    let (content_type, body) = multipart_body(&[png(40, 40, [1, 2, 3])], &[("dpi", "72")]);
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(body["error"].as_str().unwrap().contains("busy"), "{body}");
+
+    // Once the slot is free the same request succeeds.
+    drop(held);
+    let (content_type, body) = multipart_body(&[png(40, 40, [1, 2, 3])], &[("dpi", "72")]);
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// CORS: any origin by default, only the configured ones when a list is set.
+#[actix_web::test]
+async fn cors_can_be_restricted() {
+    let app = test::init_service(build_app(test_config())).await;
+    let request = test::TestRequest::get()
+        .uri("/api/options")
+        .insert_header(("Origin", "https://anywhere.example"))
+        .to_request();
+    let response = test::call_service(&app, request).await;
+    let allowed = response
+        .headers()
+        .get("access-control-allow-origin")
+        .expect("any origin is allowed by default")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        allowed == "*" || allowed == "https://anywhere.example",
+        "the default policy is permissive, got {allowed}"
+    );
+
+    let mut config = test_config();
+    config.cors_origins = vec!["https://collage.example".to_string()];
+    let app = test::init_service(build_app(config)).await;
+
+    let request = test::TestRequest::get()
+        .uri("/api/options")
+        .insert_header(("Origin", "https://evil.example"))
+        .to_request();
+    let response = test::call_service(&app, request).await;
+    assert!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
+        "an unlisted origin must not be allowed"
+    );
+
+    let request = test::TestRequest::get()
+        .uri("/api/options")
+        .insert_header(("Origin", "https://collage.example"))
+        .to_request();
+    let response = test::call_service(&app, request).await;
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "https://collage.example"
+    );
+}
+
+/// The server-wide upload budget answers 503 when it is already holding as much as it will.
+#[actix_web::test]
+async fn a_full_upload_budget_answers_503() {
+    let mut config = test_config();
+    // Smaller than the photo below, so the reservation cannot be made.
+    config.upload_budget = Arc::new(UploadBudget::new(1024));
+    let app = test::init_service(build_app(config)).await;
+    let (content_type, body) = multipart_body(&[png(400, 400, [1, 2, 3])], &[("dpi", "72")]);
+
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(
+        body["error"].as_str().unwrap().contains("holding"),
+        "{body}"
+    );
+}
+
+/// A rendered page and the errors around it are never stored by a shared cache.
+#[actix_web::test]
+async fn renders_are_not_cacheable() {
+    let app = test::init_service(build_app(test_config())).await;
+    let (content_type, body) = multipart_body(&[png(60, 40, [10, 20, 30])], &[("dpi", "72")]);
+    let response = test::call_service(&app, collage_request!(content_type, body)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
 }

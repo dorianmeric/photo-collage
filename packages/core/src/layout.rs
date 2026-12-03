@@ -359,6 +359,13 @@ pub const MIN_RATIO: f32 = 0.08;
 /// Largest share one side of a split can take (the mirror of [`MIN_RATIO`]).
 pub const MAX_RATIO: f32 = 1.0 - MIN_RATIO;
 
+/// Largest number of cells a client-supplied layout may describe.
+///
+/// The splitter never comes close (a twelve-photo page has twelve cells); the cap exists so that
+/// untrusted input cannot hand the renderer a million-cell job. [`Layout::validate_against`]
+/// enforces it.
+pub const MAX_CELLS: usize = 200;
+
 /// The band generated layouts keep their split points in. Tighter than the drag limits so the
 /// first grid always looks deliberate rather than accidental.
 const GENERATED_RATIO_RANGE: std::ops::RangeInclusive<f32> = 0.32..=0.68;
@@ -596,6 +603,92 @@ impl Layout {
     /// True when nothing has been arranged yet.
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// Check a layout that came from *outside* before it is rendered.
+    ///
+    /// # Why this exists
+    /// A layout is normally produced by the splitter, so its geometry is sound by construction. The
+    /// REST API also accepts a client-supplied layout (`layout=…` in the multipart form) so an
+    /// edited grid can be re-rendered, and that input is untrusted: a cell of 4 000 000 000 pixels
+    /// would make the renderer try to allocate a 12 GB tile before clipping it to the page. Every
+    /// field that reaches a buffer allocation is therefore checked here.
+    ///
+    /// # How to use
+    /// ```ignore
+    /// layout.validate_against((2480, 3508), photos.len())?;
+    /// ```
+    ///
+    /// # Output
+    /// `Ok(())` when the layout can be rendered onto `canvas` with `photos` uploads, or a single
+    /// sentence naming the field that is wrong.
+    pub fn validate_against(&self, canvas: (u32, u32), photos: usize) -> Result<(), String> {
+        let cells = self.slots.len();
+        if cells == 0 {
+            return Err("`layout` has no cells".to_string());
+        }
+        if cells > MAX_CELLS {
+            return Err(format!(
+                "`layout` has {cells} cells; {MAX_CELLS} is the maximum"
+            ));
+        }
+        if self.assignment.len() != cells || self.crop.len() != cells {
+            return Err(format!(
+                "`layout` is inconsistent: {cells} slots, {} assignments, {} crops",
+                self.assignment.len(),
+                self.crop.len()
+            ));
+        }
+        if let Some(bad) = self.assignment.iter().find(|photo| **photo >= photos) {
+            return Err(format!(
+                "`layout` refers to photo {bad}, but only {photos} photo(s) were uploaded"
+            ));
+        }
+        for (index, crop) in self.crop.iter().enumerate() {
+            if !crop.zoom.is_finite() || !(1.0..=Crop::MAX_ZOOM).contains(&crop.zoom) {
+                return Err(format!(
+                    "cell {} has zoom {}; it must be between 1 and {}",
+                    index + 1,
+                    crop.zoom,
+                    Crop::MAX_ZOOM
+                ));
+            }
+            if !crop.pan.0.is_finite()
+                || !crop.pan.1.is_finite()
+                || !(0.0..=1.0).contains(&crop.pan.0)
+                || !(0.0..=1.0).contains(&crop.pan.1)
+            {
+                return Err(format!(
+                    "cell {} has pan [{}, {}]; both must be between 0 and 1",
+                    index + 1,
+                    crop.pan.0,
+                    crop.pan.1
+                ));
+            }
+        }
+        for (index, slot) in self.slots.iter().enumerate() {
+            let right = u64::from(slot.x) + u64::from(slot.w);
+            let bottom = u64::from(slot.y) + u64::from(slot.h);
+            if slot.w == 0 || slot.h == 0 {
+                return Err(format!(
+                    "cell {} is {}×{} px; both sides must be at least 1",
+                    index + 1,
+                    slot.w,
+                    slot.h
+                ));
+            }
+            if right > u64::from(canvas.0) || bottom > u64::from(canvas.1) {
+                return Err(format!(
+                    "cell {} spans ({}, {}) to ({right}, {bottom}), outside the {}×{} px page",
+                    index + 1,
+                    slot.x,
+                    slot.y,
+                    canvas.0,
+                    canvas.1
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Which photo index is currently shown in `slot`.
@@ -1815,5 +1908,138 @@ mod tests {
         assert_eq!(layout.len(), 1);
         // Out-of-range indices are ignored too.
         assert!(layout.remove_slot(7).is_none());
+    }
+
+    /// A layout the splitter produced always validates against its own canvas.
+    #[test]
+    fn generated_layouts_validate() {
+        for seed in [1u64, 7, 4212] {
+            for count in 1..=12 {
+                let options = crate::CollageOptions {
+                    seed: Some(seed),
+                    ..Default::default()
+                };
+                let aspects: Vec<f32> = (0..count).map(|index| 1.0 + index as f32 * 0.1).collect();
+                let (layout, _) =
+                    crate::compute_layout(&options, &aspects).unwrap_or_else(|error| {
+                        panic!("{count} photos, seed {seed}: {}", error.message)
+                    });
+                let canvas = options.canvas_px();
+                layout
+                    .validate_against(canvas, count)
+                    .unwrap_or_else(|error| panic!("{count} photos, seed {seed}: {error}"));
+            }
+        }
+    }
+
+    /// A cell larger than the page is refused: that is the shape a malicious `layout` uses.
+    #[test]
+    fn a_cell_bigger_than_the_page_is_refused() {
+        let canvas = a4().canvas_px(300);
+        let layout = Layout {
+            slots: vec![Slot {
+                x: 0,
+                y: 0,
+                w: u32::MAX,
+                h: u32::MAX,
+            }],
+            assignment: vec![0],
+            crop: vec![Crop::centred()],
+            tree: None,
+        };
+        let error = layout
+            .validate_against(canvas, 1)
+            .expect_err("a 4-billion-pixel cell must be refused");
+        assert!(error.contains("outside the"), "{error}");
+    }
+
+    /// Zero-sized cells, unknown photos and out-of-range framing are refused too.
+    #[test]
+    fn malformed_layouts_are_refused() {
+        let canvas = a4().canvas_px(300);
+        let good = Slot {
+            x: 118,
+            y: 118,
+            w: 100,
+            h: 100,
+        };
+
+        let empty = Layout::default();
+        assert!(
+            empty
+                .validate_against(canvas, 1)
+                .unwrap_err()
+                .contains("no cells")
+        );
+
+        let mismatched = Layout {
+            slots: vec![good],
+            assignment: vec![0, 1],
+            crop: vec![Crop::centred()],
+            tree: None,
+        };
+        assert!(
+            mismatched
+                .validate_against(canvas, 2)
+                .unwrap_err()
+                .contains("inconsistent")
+        );
+
+        let missing_photo = Layout {
+            slots: vec![good],
+            assignment: vec![3],
+            crop: vec![Crop::centred()],
+            tree: None,
+        };
+        assert!(
+            missing_photo
+                .validate_against(canvas, 1)
+                .unwrap_err()
+                .contains("refers to photo 3")
+        );
+
+        let flat = Layout {
+            slots: vec![Slot { w: 0, ..good }],
+            assignment: vec![0],
+            crop: vec![Crop::centred()],
+            tree: None,
+        };
+        assert!(
+            flat.validate_against(canvas, 1)
+                .unwrap_err()
+                .contains("at least 1")
+        );
+
+        let over_zoomed = Layout {
+            slots: vec![good],
+            assignment: vec![0],
+            crop: vec![Crop {
+                zoom: 50.0,
+                pan: (0.5, 0.5),
+            }],
+            tree: None,
+        };
+        assert!(
+            over_zoomed
+                .validate_against(canvas, 1)
+                .unwrap_err()
+                .contains("zoom")
+        );
+
+        let off_pan = Layout {
+            slots: vec![good],
+            assignment: vec![0],
+            crop: vec![Crop {
+                zoom: 1.0,
+                pan: (9.0, 0.5),
+            }],
+            tree: None,
+        };
+        assert!(
+            off_pan
+                .validate_against(canvas, 1)
+                .unwrap_err()
+                .contains("pan")
+        );
     }
 }

@@ -17,7 +17,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageDecoder, ImageReader};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageError, ImageReader, Limits};
 
 use crate::render::load_oriented_image;
 
@@ -145,6 +145,7 @@ impl PhotoSource for MemorySource {
 pub struct BytesSource<'a> {
     blobs: &'a [Vec<u8>],
     max_edge: Option<u32>,
+    limits: DecodeLimits,
 }
 
 impl<'a> BytesSource<'a> {
@@ -158,7 +159,23 @@ impl<'a> BytesSource<'a> {
     /// # Output
     /// A source that decodes (and optionally downscales) each photo per tile.
     pub fn new(blobs: &'a [Vec<u8>], max_edge: Option<u32>) -> Self {
-        Self { blobs, max_edge }
+        Self::with_limits(blobs, max_edge, DecodeLimits::default())
+    }
+
+    /// The same source with an explicit decode budget.
+    ///
+    /// # How to use
+    /// Used by the browser, where the wasm heap is much smaller than a desktop's memory:
+    /// a file that would not fit is refused instead of aborting the module.
+    /// ```ignore
+    /// let source = BytesSource::with_limits(&uploads, Some(4000), DecodeLimits::from_megabytes(20_000, 384));
+    /// ```
+    pub fn with_limits(blobs: &'a [Vec<u8>], max_edge: Option<u32>, limits: DecodeLimits) -> Self {
+        Self {
+            blobs,
+            max_edge,
+            limits,
+        }
     }
 }
 
@@ -172,12 +189,98 @@ impl PhotoSource for BytesSource<'_> {
             .blobs
             .get(index)
             .ok_or_else(|| format!("photo {index} is not in this collage"))?;
-        let image = decode_bytes(bytes, self.max_edge)?;
+        let image = decode_bytes_with_limits(bytes, self.max_edge, self.limits)?;
         Ok(use_image(&image))
     }
 
     fn describe(&self, index: usize) -> String {
         format!("photo {}", index + 1)
+    }
+}
+
+/// Hard caps applied to an image *before* its pixels are allocated.
+///
+/// # Why this exists
+/// Compressed formats are extremely dense: a 40 KB PNG can describe a 50 000 × 50 000 image, and a
+/// decoder that trusts the header would try to allocate tens of gigabytes for it. That is a
+/// one-request denial of service for any server that accepts uploads, so every decode that starts
+/// from untrusted bytes goes through these limits.
+///
+/// Both caps are checked against the header dimensions *before* any pixel buffer is created, which
+/// makes the rejection independent of what the individual format decoder supports.
+///
+/// # How to use
+/// ```ignore
+/// let limits = DecodeLimits::from_megabytes(20_000, 256);
+/// let image = decode_bytes_with_limits(&upload, None, limits)?;
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeLimits {
+    /// Largest accepted width or height, in pixels.
+    pub max_side: u32,
+    /// Largest accepted decoded image, in bytes (width × height × bytes per pixel).
+    pub max_alloc_bytes: u64,
+}
+
+impl DecodeLimits {
+    /// Limits from a side length in pixels and a decoded-size budget in bytes.
+    pub const fn new(max_side: u32, max_alloc_bytes: u64) -> Self {
+        Self {
+            max_side,
+            max_alloc_bytes,
+        }
+    }
+
+    /// Limits from a side length in pixels and a decoded-size budget in megabytes.
+    pub const fn from_megabytes(max_side: u32, megabytes: u64) -> Self {
+        Self::new(max_side, megabytes * 1024 * 1024)
+    }
+
+    /// The decoded-size budget in whole megabytes, for log lines and error messages.
+    pub fn megabytes(&self) -> u64 {
+        self.max_alloc_bytes / (1024 * 1024)
+    }
+
+    /// The same limits in `image`'s vocabulary, handed to decoders that enforce them themselves.
+    fn to_image_limits(self) -> Limits {
+        // `Limits` is `#[non_exhaustive]`, so it is built from the default and then adjusted.
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(self.max_side);
+        limits.max_image_height = Some(self.max_side);
+        limits.max_alloc = Some(self.max_alloc_bytes);
+        limits
+    }
+
+    /// Reject a header whose dimensions would not fit the budget, naming the limit.
+    fn check_dimensions(self, width: u32, height: u32, colour: ColorType) -> Result<(), String> {
+        if width > self.max_side || height > self.max_side {
+            return Err(format!(
+                "image is {width}×{height} px; this build accepts at most {} px per side",
+                self.max_side
+            ));
+        }
+        let bytes = width as u64 * height as u64 * u64::from(colour.bytes_per_pixel());
+        if bytes > self.max_alloc_bytes {
+            return Err(format!(
+                "image is {width}×{height} px, which decodes to {} MB; the limit is {} MB",
+                bytes / (1024 * 1024),
+                self.megabytes()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Largest width or height, in pixels, accepted from an upload.
+///
+/// 20 000 px is far above any camera (a 200-megapixel photo is ~16 000 px on its long edge) and far
+/// below the point where a single decode would take a server down.
+pub const MAX_PHOTO_SIDE: u32 = 20_000;
+
+impl Default for DecodeLimits {
+    /// Generous enough for a 48-megapixel phone photo, small enough to keep a server alive.
+    fn default() -> Self {
+        Self::from_megabytes(MAX_PHOTO_SIDE, 512)
     }
 }
 
@@ -191,18 +294,56 @@ impl PhotoSource for BytesSource<'_> {
 /// # Output
 /// The decoded, upright [`DynamicImage`], or a single-sentence reason suitable for the user.
 pub fn decode_bytes(bytes: &[u8], max_edge: Option<u32>) -> Result<DynamicImage, String> {
+    decode_bytes_with_limits(bytes, max_edge, DecodeLimits::default())
+}
+
+/// Decode an image from memory, refusing anything bigger than `limits` allows.
+///
+/// # What it does
+/// The same decode as [`decode_bytes`], but the header dimensions are checked against `limits`
+/// first (so a decompression bomb is rejected before allocating) and the limits are then passed to
+/// the decoder, which bounds its own working memory for the formats that support it.
+///
+/// # How to use
+/// ```ignore
+/// let limits = DecodeLimits::from_megabytes(20_000, 256);
+/// let image = decode_bytes_with_limits(&upload, Some(4000), limits)?;
+/// ```
+///
+/// # Output
+/// The decoded, upright [`DynamicImage`], or a single-sentence reason: a corrupt file, or an image
+/// that is too large for the budget.
+pub fn decode_bytes_with_limits(
+    bytes: &[u8],
+    max_edge: Option<u32>,
+    limits: DecodeLimits,
+) -> Result<DynamicImage, String> {
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| format!("cannot read image header ({err})"))?;
     let mut decoder = reader
         .into_decoder()
         .map_err(|err| format!("unsupported or corrupt image format ({err})"))?;
+
+    // Check the header before any pixel buffer exists: this is the limit that stops a
+    // decompression bomb, and it does not depend on the decoder honouring `set_limits`.
+    let (header_width, header_height) = decoder.dimensions();
+    limits.check_dimensions(header_width, header_height, decoder.color_type())?;
+    decoder
+        .set_limits(limits.to_image_limits())
+        .map_err(|err| format!("cannot apply decode limits ({err})"))?;
+
     // Orientation must be read from the decoder *before* it is consumed by the decode step.
     let orientation = decoder
         .orientation()
         .map_err(|err| format!("cannot read EXIF orientation ({err})"))?;
-    let mut image = DynamicImage::from_decoder(decoder)
-        .map_err(|err| format!("cannot decode pixels ({err})"))?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|err| match err {
+        ImageError::Limits(_) => format!(
+            "image is {header_width}×{header_height} px, which is over this build's decode budget ({} MB)",
+            limits.megabytes()
+        ),
+        other => format!("cannot decode pixels ({other})"),
+    })?;
     image.apply_orientation(orientation);
 
     if let Some(max_edge) = max_edge {
@@ -224,6 +365,25 @@ pub fn decode_bytes(bytes: &[u8], max_edge: Option<u32>) -> Result<DynamicImage,
 /// # Output
 /// The display aspect ratio, or a user-facing reason.
 pub fn probe_aspect_bytes(bytes: &[u8]) -> Result<f32, String> {
+    let (width, height) = probe_oriented_size_bytes(bytes)?;
+    Ok(width as f32 / height.max(1) as f32)
+}
+
+/// Read an image's width and height from its header, without decoding any pixels.
+///
+/// # What it does
+/// Guesses the format from the content, reads the EXIF orientation and swaps the sides for a
+/// quarter turn, so the result is the size the photo will have once upright.
+///
+/// # How to use
+/// This is what lets a client reject a photo that is too large *before* paying for a decode:
+/// ```ignore
+/// let (width, height) = probe_oriented_size_bytes(&upload)?;
+/// ```
+///
+/// # Output
+/// `(width, height)` in pixels, or a user-facing reason why the file is not a usable image.
+pub fn probe_oriented_size_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| format!("cannot read image header ({err})"))?;
@@ -241,18 +401,28 @@ pub fn probe_aspect_bytes(bytes: &[u8]) -> Result<f32, String> {
             | image::metadata::Orientation::Rotate90FlipH
             | image::metadata::Orientation::Rotate270FlipH
     );
-    let (width, height) = if quarter_turned {
-        (height, width)
+    if quarter_turned {
+        Ok((height, width))
     } else {
-        (width, height)
-    };
-    Ok(width as f32 / height.max(1) as f32)
+        Ok((width, height))
+    }
 }
 
 /// Display aspect ratio of a decoded image (`width / height`).
 pub fn aspect_of(image: &DynamicImage) -> f32 {
     let (width, height) = (image.width(), image.height());
     width as f32 / height.max(1) as f32
+}
+
+/// How much memory a decoded photo occupies (`width × height × bytes per pixel`).
+///
+/// # How to use
+/// Used by the server to keep a running total while decoding an upload, so that forty legal photos
+/// still cannot add up to more memory than the box has.
+pub fn decoded_bytes(image: &DynamicImage) -> u64 {
+    u64::from(image.width())
+        * u64::from(image.height())
+        * u64::from(image.color().bytes_per_pixel())
 }
 
 #[cfg(test)]
@@ -290,6 +460,44 @@ mod tests {
             .unwrap();
         let image = decode_bytes(&bytes, Some(100)).unwrap();
         assert_eq!((image.width(), image.height()), (100, 50));
+    }
+
+    /// An image wider than the limit is refused from its header, before any pixels are allocated.
+    #[test]
+    fn decode_limits_reject_an_oversized_header() {
+        let mut bytes = Vec::new();
+        RgbImage::from_pixel(400, 200, Rgb([1, 2, 3]))
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let error = decode_bytes_with_limits(&bytes, None, DecodeLimits::new(100, u64::MAX))
+            .expect_err("a 400 px wide image must not pass a 100 px limit");
+        assert!(error.contains("400×200"), "{error}");
+        assert!(error.contains("100 px per side"), "{error}");
+    }
+
+    /// A wide-but-legal header whose pixels would not fit the byte budget is refused too.
+    #[test]
+    fn decode_limits_reject_an_oversized_pixel_budget() {
+        let mut bytes = Vec::new();
+        RgbImage::from_pixel(400, 200, Rgb([1, 2, 3]))
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        // 400 × 200 RGB is 240 000 bytes; 1 MB is plenty, 0 is not.
+        let error = decode_bytes_with_limits(&bytes, None, DecodeLimits::new(10_000, 1024))
+            .expect_err("a 240 KB image must not pass a 1 KB budget");
+        assert!(error.contains("limit is 0 MB"), "{error}");
+    }
+
+    /// Generous limits change nothing: the default budget accepts an ordinary photo.
+    #[test]
+    fn default_limits_accept_an_ordinary_photo() {
+        let mut bytes = Vec::new();
+        RgbImage::from_pixel(640, 480, Rgb([9, 8, 7]))
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let image = decode_bytes_with_limits(&bytes, None, DecodeLimits::default())
+            .expect("the default limits must accept a normal photo");
+        assert_eq!((image.width(), image.height()), (640, 480));
     }
 
     /// A missing index is an error, not a panic — the renderer turns it into a white hole.

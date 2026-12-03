@@ -129,6 +129,10 @@ The repo is a Rust workspace plus an npm workspace, and the root package is the 
 
 ```
 src/main.rs                  umbrella package: `cargo run` → API + web editor
+run-desktop-gui.ps1          Windows: run the desktop editor (release)
+run-cli.ps1                  Windows: run the headless exporter (release)
+run-web.ps1                  Windows: build + serve the browser editor (wasm, static)
+run-api.ps1                  Windows: run the REST API server (release)
 scripts/package-web.mjs      `npm run build` → deployment zip for the web app
 packages/
   core/      collage-core       the engine: layout, options, crop maths, rendering, encoding
@@ -196,6 +200,36 @@ cargo run                      # http://127.0.0.1:8080
 missing it still starts and shows a page explaining `npm run build`; `COLLAGE_STATIC_DIR` can point
 at a build elsewhere. `cargo run -p collage-api` runs exactly the same server while building only the
 API package.
+
+### Windows run scripts
+
+Four PowerShell scripts in the repository root wrap the commands above. Each one builds the release
+binary when it is missing and forwards any extra arguments:
+
+| Script | What it runs |
+| --- | --- |
+| `.\run-desktop-gui.ps1` | the desktop editor, `cargo run --release -p collage-gui`; arguments are photo paths |
+| `.\run-cli.ps1` | the headless exporter, `cargo run --release -p collage-cli`; arguments go to the CLI (`--help`, `-o`, `--seed`, …) |
+| `.\run-web.ps1` | builds `apps/web/ui/dist` when it is missing or older than its sources, then serves the static wasm editor at `http://127.0.0.1:8080` with `vite preview` — no server, no API. Switches: `-Rebuild`, `-BuildOnly`, `-NoBrowser`, `-Host`, `-Port` |
+| `.\run-api.ps1` | the REST API server, `cargo run --release -p collage-api` |
+
+```powershell
+.\run-desktop-gui.ps1 .\photos
+.\run-cli.ps1 -v --seed 4212 -o .\collage.jpg .\photos
+.\run-web.ps1
+.\run-api.ps1
+```
+
+`run-web.ps1` reuses an up-to-date `dist/` and rebuilds it (wasm + Vite) when a source file is
+newer, so editing the React editor and re-running it is enough. It only serves the static build:
+the collage is laid out and rendered in the page by the wasm engine, so nothing is uploaded and no
+REST API is started. `run-api.ps1` serves that same web build next to `/api/*` whenever
+`apps/web/ui/dist` exists — that is the server's normal behaviour — so set `COLLAGE_STATIC_DIR`
+elsewhere if you want the API on its own.
+
+If Windows refuses to run them ("running scripts is disabled on this system"), call them through
+`powershell -ExecutionPolicy Bypass -File .\run-web.ps1`, or allow local scripts once with
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
 ## Usage — desktop
 
@@ -284,8 +318,19 @@ On a touch screen there is no hover, so **tapping a photo selects it and its fou
 that photo** (with larger targets to suit a finger); tapping another photo selects that one, and
 swapping stays on the ⇄ button. The footer links the version to the source on GitHub.
 
-`apps/web/ui/dist` is a plain static folder — host it anywhere. The easiest way to try it is to let
-the API serve it:
+The browser editor never uploads anything, but it is still careful with what it is handed: a photo
+above 20 000 px per side is refused when it is added, and the decoder is capped at 384 MB of decoded
+pixels so a decompression bomb fails the export with a message instead of aborting the wasm module.
+
+`apps/web/ui/dist` is a plain static folder — host it anywhere. The quickest local try is
+`run-web.ps1`, which builds it and serves it with `vite preview` (static only, no API):
+
+```bash
+npm install && npm run build
+powershell -ExecutionPolicy Bypass -File .\run-web.ps1   # http://127.0.0.1:8080, wasm only
+```
+
+If you also want the REST API, let the API serve the same folder:
 
 ```bash
 cargo run        # API + editor on http://127.0.0.1:8080
@@ -390,8 +435,9 @@ Errors are always JSON:
   "hints": ["use a margin below 104 mm (default is 4)"] }
 ```
 
-`400` malformed field, `413` body too large, `422` unusable settings or photos, `500` render/encode
-failure.
+`400` malformed field or layout, `408` upload did not arrive in time, `413` body or field too
+large, `422` unusable settings or photos, `503` the server is busy rendering and the wait budget ran
+out, `500` render/encode failure.
 
 Server configuration:
 
@@ -400,11 +446,58 @@ Server configuration:
 | `COLLAGE_BIND` | `127.0.0.1:8080` | listen address |
 | `COLLAGE_MAX_UPLOAD_MB` | `64` | total request size limit |
 | `COLLAGE_MAX_PHOTOS` | `40` | photos accepted per request |
+| `COLLAGE_MAX_CANVAS_MB` | `256` | largest page, in MB of RGB pixels (A4 @ 300 PPI ≈ 26 MB, @ 600 ≈ 104 MB) |
+| `COLLAGE_MAX_DECODED_MB` | `512` | budget for all decoded photos of one request |
+| `COLLAGE_MAX_BUFFERED_MB` | `256` | upload bytes buffered across all in-flight requests |
+| `COLLAGE_MAX_RENDERS` | one per CPU | collages rendered at the same time (further requests queue) |
+| `COLLAGE_RENDER_WAIT` | `60` | seconds a request may wait for a render slot before `503` |
+| `COLLAGE_UPLOAD_TIMEOUT` | `120` | seconds a client has to send the whole body |
+| `COLLAGE_MAX_CONNECTIONS` | `1024` | simultaneous connections per worker |
+| `COLLAGE_CORS_ORIGINS` | *(any)* | comma-separated origins allowed to call the API from a browser |
 | `COLLAGE_STATIC_DIR` | `apps/web/ui/dist` when built | directory with the web build to serve at `/` |
 | `COLLAGE_LOG` | `info` | `off`/`error`/`warn`/`info`/`debug`/`trace` |
 
 The API is stateless: photos are decoded in memory, rendered and dropped when the request ends.
 Nothing is written to disk, and there is no session to expire.
+
+### Security
+
+Uploads are the only untrusted input a front-end takes, and a photo is the ideal shape for a denial
+of service: the file is tiny and the decoded pixels are enormous. Every such path is bounded:
+
+- **Upload size** — the multipart stream is counted as it arrives (total, per photo, per text field,
+  and part count). `actix-multipart` does *not* consult `web::PayloadConfig`, so the server enforces
+  this itself and answers `413` before it buffers another byte.
+- **Decompression bombs** — `image`'s header is checked *before* any pixel buffer exists: at most
+  20 000 px per side and `COLLAGE_MAX_DECODED_MB` per request, with `image::Limits` passed to the
+  decoder as a second line of defence. A 40 KB file claiming 50 000 × 50 000 is refused, not decoded.
+- **Page size** — `dpi` and `page_mm` are user-controlled, so the canvas is capped at
+  `COLLAGE_MAX_CANVAS_MB` (A4 at 1200 PPI needs ~420 MB; a 594 mm page at 1200 PPI would need
+  ~2.4 GB and is refused).
+- **Client-supplied layouts** — `layout=` can name cell rectangles directly, so every cell is checked
+  against the page and the photo list (positive size, inside the canvas, ≤ 200 cells, zoom/pan in
+  range) before the renderer allocates a tile.
+- **Concurrency** — at most `COLLAGE_MAX_RENDERS` renders run at once; the rest wait up to
+  `COLLAGE_RENDER_WAIT` seconds and then get `503` with a hint. Slow clients are cut off after
+  `COLLAGE_UPLOAD_TIMEOUT`, request headers after 10 s, idle keep-alive after 30 s.
+- **Buffered uploads** — a request buffers its photos before any of the checks above can run, so the
+  bytes are counted against a server-wide budget (`COLLAGE_MAX_BUFFERED_MB`, 256 MB) as they arrive
+  and released when the request is finished. A hundred simultaneous uploads therefore cannot add up
+  to more memory than the budget, however many connections the socket layer accepts.
+- **Headers** — every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options:
+  SAMEORIGIN`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, a
+  `Permissions-Policy` with camera/microphone/geolocation off, and a CSP that only allows
+  same-origin scripts (`'wasm-unsafe-eval'` is required to instantiate the browser engine). Rendered
+  pages and errors are `Cache-Control: no-store`, so a shared cache never keeps someone's photos.
+- **CORS** — any origin by default (the editor may be hosted anywhere and the API has no cookies);
+  set `COLLAGE_CORS_ORIGINS` to the editor's own origin to lock it down. The server logs a warning at
+  start-up while it is wide open.
+- **Errors** — always JSON with a message and hints; internal failures do not echo file paths, and
+  uploaded filenames are ignored entirely (a photo part is only ever read as bytes).
+
+Two operational notes: run the API behind a reverse proxy that terminates TLS, and add a rate limit
+there if the instance is public — the render gate bounds *how much* work runs at once, not how often
+a caller may ask. Nothing is written to disk, so there is no upload directory to protect.
 
 ## Page formats
 

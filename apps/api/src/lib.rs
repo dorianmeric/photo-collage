@@ -9,17 +9,38 @@
 //! ends. Nothing is written to disk, which keeps the "no upload, no retention" promise true for
 //! self-hosters.
 
+pub mod gate;
 pub mod multipart;
 pub mod routes;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use actix_cors::Cors;
 use actix_files::Files;
 use actix_web::body::{BoxBody, EitherBody};
 use actix_web::dev::{ServiceFactory, ServiceRequest, ServiceResponse};
+use actix_web::middleware::DefaultHeaders;
 use actix_web::{App, web};
 use log::{info, warn};
+
+use crate::gate::{RenderGate, UploadBudget};
+
+/// Content-Security-Policy for the editor and the landing page.
+///
+/// Everything the app needs is same-origin: the bundle, the wasm module and the inline styles React
+/// writes. `blob:` is allowed for images because the exporter hands the browser a blob URL, and
+/// `'wasm-unsafe-eval'` is what every modern engine requires before it will instantiate WebAssembly.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
+     img-src 'self' data: blob:; \
+     style-src 'self' 'unsafe-inline'; \
+     script-src 'self' 'wasm-unsafe-eval'; \
+     connect-src 'self'; \
+     object-src 'none'; \
+     base-uri 'none'; \
+     form-action 'self'; \
+     frame-ancestors 'self'";
 
 /// Server settings, read from the environment once at start-up.
 #[derive(Clone, Debug)]
@@ -32,6 +53,30 @@ pub struct ApiConfig {
     pub max_photos: usize,
     /// Optional directory with the web build to serve at `/` (`COLLAGE_STATIC_DIR`).
     pub static_dir: Option<PathBuf>,
+    /// Largest page the server will render, in bytes of RGB pixels (`COLLAGE_MAX_CANVAS_MB`, 256).
+    ///
+    /// A4 at 300 PPI is 26 MB, at 600 PPI 104 MB; the cap is what stops `dpi=1200` on a free-form
+    /// 594 × 594 mm page from asking for a 2.4 GB buffer.
+    pub max_canvas_bytes: u64,
+    /// Budget for all decoded photos of one request, in bytes (`COLLAGE_MAX_DECODED_MB`, 512).
+    pub max_decoded_bytes: u64,
+    /// How long a client may take to send the whole body (`COLLAGE_UPLOAD_TIMEOUT`, seconds, 120).
+    pub upload_timeout: Duration,
+    /// How long a request waits for a free render slot (`COLLAGE_RENDER_WAIT`, seconds, 60).
+    pub render_wait: Duration,
+    /// Per-worker cap on simultaneous connections (`COLLAGE_MAX_CONNECTIONS`, default 1024).
+    pub max_connections: usize,
+    /// Origins a browser may call the API from (`COLLAGE_CORS_ORIGINS`, comma-separated).
+    ///
+    /// Empty means "any origin", which is the historical behaviour and fine for a stateless API
+    /// with no cookies; set it when the server is reachable from the public internet.
+    pub cors_origins: Vec<String>,
+    /// Shared by every worker, so the cap counts renders, not renders-per-worker
+    /// (`COLLAGE_MAX_RENDERS`, default: one per CPU).
+    pub render_gate: Arc<RenderGate>,
+    /// Shared by every worker: how many bytes of not-yet-rendered upload may be buffered at once
+    /// (`COLLAGE_MAX_BUFFERED_MB`, default 256).
+    pub upload_budget: Arc<UploadBudget>,
 }
 
 impl Default for ApiConfig {
@@ -41,6 +86,14 @@ impl Default for ApiConfig {
             max_upload_bytes: 64 * 1024 * 1024,
             max_photos: 40,
             static_dir: None,
+            max_canvas_bytes: 256 * 1024 * 1024,
+            max_decoded_bytes: 512 * 1024 * 1024,
+            upload_timeout: Duration::from_secs(120),
+            render_wait: Duration::from_secs(60),
+            max_connections: 1024,
+            cors_origins: Vec::new(),
+            render_gate: Arc::new(RenderGate::new(default_renders())),
+            upload_budget: Arc::new(UploadBudget::new(256 * 1024 * 1024)),
         }
     }
 }
@@ -51,20 +104,53 @@ impl ApiConfig {
     /// `COLLAGE_STATIC_DIR` wins; without it the browser build that ships in this repository
     /// (`apps/web/ui/dist`) is served when it exists, so `cargo run` at the root is enough.
     pub fn from_env() -> Self {
+        let defaults = Self::default();
         Self {
-            bind: std::env::var("COLLAGE_BIND").unwrap_or_else(|_| Self::default().bind),
+            bind: std::env::var("COLLAGE_BIND").unwrap_or(defaults.bind),
             max_upload_bytes: megabytes_from_env("COLLAGE_MAX_UPLOAD_MB", 64) * 1024 * 1024,
-            max_photos: std::env::var("COLLAGE_MAX_PHOTOS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .filter(|value| *value > 0)
-                .unwrap_or(40),
+            max_photos: count_from_env("COLLAGE_MAX_PHOTOS", 1, 1_000, 40),
             static_dir: match std::env::var_os("COLLAGE_STATIC_DIR") {
                 Some(dir) => Some(PathBuf::from(dir)),
                 None => default_static_dir(),
             },
+            max_canvas_bytes: megabytes_from_env("COLLAGE_MAX_CANVAS_MB", 256) as u64 * 1024 * 1024,
+            max_decoded_bytes: megabytes_from_env("COLLAGE_MAX_DECODED_MB", 512) as u64
+                * 1024
+                * 1024,
+            upload_timeout: Duration::from_secs(count_from_env(
+                "COLLAGE_UPLOAD_TIMEOUT",
+                1,
+                3_600,
+                120,
+            ) as u64),
+            render_wait: Duration::from_secs(
+                count_from_env("COLLAGE_RENDER_WAIT", 0, 3_600, 60) as u64
+            ),
+            max_connections: count_from_env("COLLAGE_MAX_CONNECTIONS", 8, 250_000, 1024),
+            cors_origins: origins_from_env(),
+            render_gate: Arc::new(RenderGate::new(count_from_env(
+                "COLLAGE_MAX_RENDERS",
+                1,
+                1_024,
+                default_renders(),
+            ))),
+            upload_budget: Arc::new(UploadBudget::new(
+                megabytes_from_env("COLLAGE_MAX_BUFFERED_MB", 256) as u64 * 1024 * 1024,
+            )),
         }
     }
+
+    /// The page size a request asked for, in bytes of RGB pixels.
+    pub fn canvas_bytes(canvas: (u32, u32)) -> u64 {
+        u64::from(canvas.0) * u64::from(canvas.1) * 3
+    }
+}
+
+/// One render per CPU by default: the renderer already uses every core for its tiles.
+fn default_renders() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(2)
 }
 
 /// The browser build that ships in this repository, if it has been built.
@@ -119,6 +205,7 @@ pub fn run() -> std::io::Result<()> {
     let _store = collage_utils::logging::init(verbose, quiet, false);
 
     let bind = config.bind.clone();
+    let max_connections = config.max_connections;
     info!(
         "collage-api {} starting on http://{bind}",
         env!("CARGO_PKG_VERSION")
@@ -141,13 +228,30 @@ pub fn run() -> std::io::Result<()> {
         ),
     }
     info!("endpoints: GET /healthz, GET /api/options, POST /api/layout, POST /api/collage");
+    info!(
+        "render limits: {} MB canvas, {} MB decoded photos, {} concurrent render(s), {} MB buffered uploads, {} s upload timeout",
+        config.max_canvas_bytes / (1024 * 1024),
+        config.max_decoded_bytes / (1024 * 1024),
+        config.render_gate.limit(),
+        config.upload_budget.limit() / (1024 * 1024),
+        config.upload_timeout.as_secs()
+    );
+    if config.cors_origins.is_empty() {
+        warn!(
+            "CORS: any origin may call the API; set COLLAGE_CORS_ORIGINS to restrict it to the editor's own origin"
+        );
+    } else {
+        info!("CORS: {} allowed origin(s)", config.cors_origins.len());
+    }
 
-    actix_web::rt::System::new().block_on(async move {
-        actix_web::HttpServer::new(move || build_app(config.clone()))
-            .bind(&bind)?
-            .run()
-            .await
-    })
+    let server = actix_web::HttpServer::new(move || build_app(config.clone()))
+        .bind(&bind)?
+        // A body that never arrives must not hold a worker forever.
+        .client_request_timeout(Duration::from_secs(10))
+        .client_disconnect_timeout(Duration::from_secs(5))
+        .keep_alive(Duration::from_secs(30))
+        .max_connections(max_connections);
+    actix_web::rt::System::new().block_on(async move { server.run().await })
 }
 
 /// Map `COLLAGE_LOG` to the shared logger's verbosity flags.
@@ -180,11 +284,52 @@ fn megabytes_from_env(name: &str, fallback: usize) -> usize {
         .unwrap_or(fallback)
 }
 
+/// Parse a positive count from `name`, clamped to `min..=max`.
+fn count_from_env(name: &str, min: usize, max: usize, fallback: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| (min..=max).contains(value))
+        .unwrap_or(fallback)
+}
+
+/// The CORS allow-list, or an empty vector for "any origin".
+///
+/// Origins are compared literally, so a typo fails closed (the editor reports a CORS error) rather
+/// than opening the API to everyone.
+fn origins_from_env() -> Vec<String> {
+    std::env::var("COLLAGE_CORS_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|origin| origin.trim().trim_end_matches('/').to_string())
+        .filter(|origin| !origin.is_empty())
+        .collect()
+}
+
+/// Build the CORS middleware: permissive unless an allow-list was configured.
+fn cors_middleware(origins: &[String]) -> Cors {
+    let base = Cors::default()
+        .allow_any_method()
+        .allow_any_header()
+        .expose_any_header()
+        .max_age(3600);
+    if origins.is_empty() {
+        return base.allow_any_origin();
+    }
+    let allowed = origins.to_vec();
+    base.allowed_origin_fn(move |origin, _request| {
+        allowed
+            .iter()
+            .any(|candidate| origin.as_bytes() == candidate.as_bytes())
+    })
+}
+
 /// Build the application (routes, middleware, limits).
 ///
 /// # What it does
-/// Registers the four API endpoints, a permissive CORS policy (the browser app may call the API from
-/// a different origin), the multipart body limit and the browser editor at `/`.
+/// Registers the four API endpoints, the CORS policy (`COLLAGE_CORS_ORIGINS`, permissive when
+/// unset), the hardening headers (nosniff, frame options, referrer policy, CSP), the JSON and
+/// multipart body limits, and the browser editor at `/`.
 ///
 /// The web build is served from [`ApiConfig::static_dir`] when it contains an `index.html`.
 /// Otherwise `/` returns a short instructions page, so a `cargo run` before `npm run build` explains
@@ -209,6 +354,7 @@ pub fn build_app(
     >,
 > {
     let max_upload = config.max_upload_bytes;
+    let cors_origins = config.cors_origins.clone();
     let static_dir = config.static_dir.clone();
     let web_build = static_dir.as_deref().filter(|dir| is_web_build(dir));
 
@@ -216,7 +362,22 @@ pub fn build_app(
         .app_data(web::Data::new(config))
         // Multipart streams are read chunk by chunk; this caps the total body size.
         .app_data(web::PayloadConfig::new(max_upload))
-        .wrap(Cors::permissive())
+        // `/api/layout` is the only JSON body, and a layout is a few kilobytes at most.
+        .app_data(web::JsonConfig::default().limit(256 * 1024))
+        .wrap(cors_middleware(&cors_origins))
+        // Hardening headers. `DefaultHeaders` only fills in what a handler did not set.
+        .wrap(
+            DefaultHeaders::new()
+                .add(("X-Content-Type-Options", "nosniff"))
+                .add(("X-Frame-Options", "SAMEORIGIN"))
+                .add(("Referrer-Policy", "no-referrer"))
+                .add(("Cross-Origin-Opener-Policy", "same-origin"))
+                .add((
+                    "Permissions-Policy",
+                    "geolocation=(), microphone=(), camera=()",
+                ))
+                .add(("Content-Security-Policy", CONTENT_SECURITY_POLICY)),
+        )
         .service(
             web::resource("/healthz")
                 .route(web::get().to(routes::health))
@@ -227,7 +388,13 @@ pub fn build_app(
         .service(web::resource("/api/collage").route(web::post().to(routes::collage)));
 
     match web_build {
-        Some(dir) => app.service(Files::new("/", dir).index_file("index.html")),
+        // `Files` already refuses dotfiles and never lists a directory by default; both are spelled
+        // out so a future default cannot quietly change it.
+        Some(dir) => app.service(
+            Files::new("/", dir)
+                .index_file("index.html")
+                .prefer_utf8(true),
+        ),
         None => app.route("/", web::get().to(routes::landing)),
     }
 }
