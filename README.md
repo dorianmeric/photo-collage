@@ -4,6 +4,7 @@
 [![Runs on Windows, macOS and Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-3ddc84.svg)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://rustup.rs/)
 [![Latest release](https://img.shields.io/github/v/release/dorianmeric/photo-collage.svg)](https://github.com/dorianmeric/photo-collage/releases)
+[![Live demo](https://img.shields.io/badge/demo-live-3ddc84.svg)](https://dorianmeric.github.io/photo-collage/)
 
 **A free, open-source collage maker that turns 2–12 photos into a print-ready photo collage, photo
 grid or mood board.** One engine, four ways to use it:
@@ -12,7 +13,7 @@ grid or mood board.** One engine, four ways to use it:
 | --- | --- | --- |
 | **Desktop** | The full editor: drag photos in, drag borders, zoom, rotate, export | `photo-collage` |
 | **CLI** | Headless, scriptable render — same options, same pixels | `photo-collage-cli` |
-| **Web (WASM)** | The same editor in a browser, rendering locally, no upload | static site, or served by `cargo run` |
+| **Web (WASM)** | The same editor in a browser, rendering locally, no upload | [live demo](https://dorianmeric.github.io/photo-collage/), static site, or served by `cargo run` |
 | **REST API** | `POST` photos + parameters, get the image back | `collage-api` / `cargo run` |
 
 No account, no subscription, no watermark, no upload. The desktop app runs offline on Windows, macOS
@@ -32,6 +33,12 @@ print resolution — A4 at 300 PPI by default. Pick the page shape and turn it e
 portrait or landscape — or drag the edge of the paper to any size you like.
 
 ## Screenshots & demos
+
+**Live in the browser:** **[dorianmeric.github.io/photo-collage](https://dorianmeric.github.io/photo-collage/)**
+— the same editor compiled to WebAssembly. Nothing to install, and nothing is uploaded: the wasm
+module lays the page out and renders it inside the tab. It is rebuilt and published by
+[`.github/workflows/pages.yml`](.github/workflows/pages.yml) on every push to `main` and on every
+release tag.
 
 The desktop app with ten photos on an A4 portrait page:
 
