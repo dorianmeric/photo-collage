@@ -877,12 +877,22 @@ export function CanvasStage(props: CanvasStageProps) {
       onStatus({ kind: "info", text: "Gesture cancelled." });
     };
 
+    // A finger can be taken away mid-drag (the browser starts scrolling, an app switch, a call).
+    // Ending the gesture here keeps the strip and the cursor from staying armed for a pointer that
+    // no longer exists — and keeps whatever framing the drag already applied.
+    const onCancel = () => {
+      setGesture(null);
+      onStatus({ kind: "info", text: "Gesture interrupted — the change so far was kept." });
+    };
+
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("keydown", onKey);
     };
   }, [gesture, engine, onRefresh, onStatus, commitSwap, pendingSwap]);

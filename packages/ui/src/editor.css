@@ -17,8 +17,12 @@
 .pc-app {
   display: flex;
   flex-direction: column;
+  /* `100vh` is taller than the visible area on a phone (the address bar is included); the dynamic
+     viewport keeps the editor exactly one screen tall, so no drag can pan the document instead. */
   height: 100vh;
+  height: 100dvh;
   min-height: 0;
+  overscroll-behavior: none;
   background: var(--pc-backdrop);
   color: var(--pc-ink);
   font: 13px/1.4 "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -203,6 +207,8 @@
   background: rgba(12, 12, 14, 0.82);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
   z-index: 3;
+  /* Nothing here is scrollable, and every press starts a pointer gesture. */
+  touch-action: none;
 }
 
 .pc-icon-btn {
@@ -218,6 +224,14 @@
   background: transparent;
   color: #f2f2f6;
   cursor: pointer;
+  /*
+   * Zoom, move and swap are drag gestures tracked from `pointerdown` to `pointerup`. Without this,
+   * Chrome on Android reads the first few pixels of the drag as a page scroll: it moves the photo
+   * once, then fires `pointercancel` and pans the document instead.
+   */
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .pc-icon-btn:hover {
