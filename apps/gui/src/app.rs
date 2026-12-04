@@ -239,11 +239,17 @@ struct IconStrip {
 /// Corner radius of the empty-state drop zone.
 const DROP_ZONE_RADIUS: f32 = 18.0;
 
+/// Size of the "Select Photos" button that sits inside the empty-state drop zone.
+const EMPTY_BUTTON_WIDTH: f32 = 168.0;
+/// Height of the "Select Photos" button that sits inside the empty-state drop zone.
+const EMPTY_BUTTON_HEIGHT: f32 = 30.0;
+
 /// Where the empty-state drop zone sits: centred on the canvas, sized relative to it.
 ///
 /// # What it does
 /// Keeps the dashed rectangle proportional to the window (so it looks right small and large) and
-/// clamps it so it never outgrows the available space.
+/// clamps it so it never outgrows the available space. The minimum height leaves room for the whole
+/// invitation: the plus, the "Drop images here" caption and the "Select Photos" button underneath.
 ///
 /// # How to use
 /// ```ignore
@@ -251,11 +257,34 @@ const DROP_ZONE_RADIUS: f32 = 18.0;
 /// ```
 ///
 /// # Output
-/// A centred rectangle of roughly 45% × 26% of the canvas, at least 220 × 120 px.
+/// A centred rectangle of roughly 45% × 26% of the canvas, at least 220 × 170 px.
 fn drop_zone_rect(canvas: egui::Rect) -> egui::Rect {
     let width = (canvas.width() * 0.45).clamp(220.0, 460.0);
-    let height = (width * 0.46).clamp(120.0, 240.0);
+    let height = (width * 0.46).clamp(170.0, 240.0);
     egui::Rect::from_center_size(canvas.center(), egui::vec2(width, height))
+}
+
+/// The "Select Photos" button on the empty screen: centred in the drop zone, under its caption.
+///
+/// # What it does
+/// Gives the button a place that reads as part of the dashed card. The offset is clamped so the
+/// button stays inside the zone even when the window is too small for the intended spacing.
+///
+/// # How to use
+/// ```ignore
+/// let button = empty_state_button_rect(drop_zone_rect(canvas_rect));
+/// ```
+///
+/// # Output
+/// The button rectangle in screen space.
+fn empty_state_button_rect(drop_zone: egui::Rect) -> egui::Rect {
+    let top = (drop_zone.center().y + 28.0)
+        .min(drop_zone.bottom() - EMPTY_BUTTON_HEIGHT - 14.0)
+        .max(drop_zone.top() + 8.0);
+    egui::Rect::from_min_size(
+        egui::pos2(drop_zone.center().x - EMPTY_BUTTON_WIDTH / 2.0, top),
+        egui::vec2(EMPTY_BUTTON_WIDTH, EMPTY_BUTTON_HEIGHT),
+    )
 }
 
 /// Draw a dotted rounded rectangle.
@@ -2257,9 +2286,11 @@ impl CollageApp {
     ///
     /// # What it does
     /// Draws the invitation to drop images — a rounded rectangle with a dotted border, a big plus
-    /// and "Drop images here" — plus two short lines underneath for the other ways in (the Select
-    /// Photos button and the per-photo action buttons). This is what a first-time user sees, so it
-    /// carries the whole "you can drag files onto this window" message.
+    /// and "Drop images here" — plus two short lines underneath for the other ways in (the file
+    /// formats and the per-photo action buttons). This is what a first-time user sees, so it carries
+    /// the whole "you can drag files onto this window" message. The "Select Photos" button that
+    /// belongs in the card is a real widget: [`Self::empty_state_picker`] adds it at the rectangle
+    /// [`empty_state_button_rect`] reports, a few pixels below the caption.
     ///
     /// # How to use
     /// Called from [`Self::canvas_ui`] when there is nothing to draw.
@@ -2268,6 +2299,7 @@ impl CollageApp {
     /// Painting only: dashed border, plus glyph and text.
     fn paint_empty_state(&self, painter: &egui::Painter, rect: egui::Rect) {
         let drop_zone = drop_zone_rect(rect);
+        let button = empty_state_button_rect(drop_zone);
 
         painter.text(
             egui::pos2(drop_zone.center().x, drop_zone.top() - 34.0),
@@ -2277,7 +2309,8 @@ impl CollageApp {
             egui::Color32::from_rgb(205, 205, 210),
         );
 
-        // Drop target: faint fill, dotted rounded border, big plus, caption.
+        // Drop target: faint fill, dotted rounded border, big plus, caption, and room at the bottom
+        // for the picker button.
         painter.rect_filled(
             drop_zone,
             DROP_ZONE_RADIUS,
@@ -2292,8 +2325,10 @@ impl CollageApp {
             6.0,
         );
 
-        // A plus made of two rounded bars, so it does not depend on font glyph coverage.
-        let plus_centre = drop_zone.center() - egui::vec2(0.0, 14.0);
+        // A plus made of two rounded bars, so it does not depend on font glyph coverage. Plus,
+        // caption and button are centred as one stack inside the zone, so the card stays balanced
+        // as the window changes size.
+        let plus_centre = drop_zone.center() - egui::vec2(0.0, 38.0);
         let arm = 22.0;
         let thickness = 6.0;
         let ink = egui::Color32::from_gray(210);
@@ -2317,7 +2352,7 @@ impl CollageApp {
         );
 
         for (index, line) in [
-            "…or click 'Select Photos' (2–12 images work best)",
+            "2–12 images work best — jpg, png, webp or tiff",
             "Hover a photo for its ⇄ / zoom / move / rotate buttons",
         ]
         .iter()
@@ -2325,7 +2360,7 @@ impl CollageApp {
         {
             painter.text(
                 egui::pos2(
-                    drop_zone.center().x,
+                    button.center().x,
                     drop_zone.bottom() + 26.0 + index as f32 * 22.0,
                 ),
                 egui::Align2::CENTER_CENTER,
@@ -2333,6 +2368,43 @@ impl CollageApp {
                 egui::FontId::proportional(14.0),
                 MUTED,
             );
+        }
+    }
+
+    /// The "Select Photos" button in the middle of the empty screen.
+    ///
+    /// # What it does
+    /// Puts a real button inside the dashed drop zone, under the invitation, so the desktop's first
+    /// screen offers the same one-click way in as the web build. It calls [`Self::pick_photos`], the
+    /// same entry point as the toolbar button, so both paths load photos identically.
+    ///
+    /// # How to use
+    /// Called from [`Self::canvas_ui`] on its empty branch, after the drop zone has been painted.
+    ///
+    /// # Output
+    /// Opens the native picker, or does nothing while a job owns the session.
+    fn empty_state_picker(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        // A load or export owns the screen: the busy card is painted over this spot, and the toolbar
+        // button is disabled for the same reason.
+        if self.job.is_some() {
+            return;
+        }
+
+        let button_rect = empty_state_button_rect(drop_zone_rect(rect));
+        let button = egui::Button::new(
+            egui::RichText::new("Select Photos")
+                .strong()
+                .color(egui::Color32::from_rgb(4, 18, 27)),
+        )
+        .fill(ACCENT)
+        .min_size(button_rect.size());
+
+        if ui
+            .put(button_rect, button)
+            .on_hover_text("Choose 2–12 images (jpg, png, webp, tiff)")
+            .clicked()
+        {
+            self.pick_photos(ui.ctx());
         }
     }
 
@@ -3551,6 +3623,8 @@ impl CollageApp {
 
         if self.photos.is_empty() || self.layout.is_empty() {
             self.paint_empty_state(&painter, rect);
+            // A real widget, painted after the drop card so it sits on top of it.
+            self.empty_state_picker(ui, rect);
             self.paint_busy_overlay(ui, rect);
             self.paint_drop_overlay(ui, rect);
             return;
@@ -4379,6 +4453,30 @@ mod tests {
             assert!(
                 canvas.contains_rect(zone),
                 "{zone:?} does not fit {canvas:?}"
+            );
+        }
+    }
+
+    /// The empty-state picker button must sit inside the dashed zone, centred, and below the
+    /// "Drop images here" caption so it never covers it.
+    #[test]
+    fn empty_state_button_fits_the_drop_zone() {
+        for (w, h) in [(1180.0, 800.0), (600.0, 400.0), (2400.0, 1500.0)] {
+            let canvas = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+            let zone = drop_zone_rect(canvas);
+            let button = empty_state_button_rect(zone);
+            assert!(
+                zone.contains_rect(button),
+                "{button:?} does not fit {zone:?}"
+            );
+            assert!(
+                (button.center().x - zone.center().x).abs() < 0.01,
+                "{button:?} is not centred in {zone:?}"
+            );
+            // The caption is drawn at plus_centre.y + arm + 20, i.e. 4 px below the zone centre.
+            assert!(
+                button.top() > zone.center().y + 13.0,
+                "{button:?} would overlap the caption"
             );
         }
     }
