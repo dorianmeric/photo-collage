@@ -1,6 +1,6 @@
 {
   "name": "photo-collage",
-  "version": "0.7.0",
+  "version": "1.0.0",
   "private": true,
   "description": "PhotoCollage — one collage engine, four front-ends (desktop, CLI, browser, REST API)",
   "license": "MIT",

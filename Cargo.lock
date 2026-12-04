@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "collage-api"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "actix-cors",
  "actix-files",
@@ -1182,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "collage-cli"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "collage-core",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "collage-core"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "image",
  "log",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "collage-gui"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "collage-core",
  "collage-utils",
@@ -1218,14 +1218,14 @@ dependencies = [
 
 [[package]]
 name = "collage-utils"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "collage-web-wasm"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "collage-core",
  "console_error_panic_hook",
@@ -3787,7 +3787,7 @@ dependencies = [
 
 [[package]]
 name = "photo-collage"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "collage-api",
 ]
