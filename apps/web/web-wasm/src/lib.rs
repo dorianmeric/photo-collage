@@ -9,6 +9,10 @@
 //! The layout lives in Rust on purpose: the browser never re-implements the split tree, the crop
 //! clamping or the aspect matching, so "the web version drew it differently" cannot happen.
 //!
+//! [`Exporter`] is the exception that proves the rule: it renders a page from a list of rectangles
+//! and crops with no layout at all, so a Web Worker can composite and encode an export from the
+//! snapshot's geometry while the main thread keeps painting the editor.
+//!
 //! ```js
 //! import init, { Session, version } from "./wasm/collage_web_wasm.js";
 //! await init();
@@ -19,10 +23,12 @@
 //! const png = session.render("png");     // Uint8Array
 //! ```
 
-use collage_core::layout::{self, Crop, Layout, Orientation, Page, PageFormat, Rotation};
+use collage_core::layout::{self, Crop, Layout, Orientation, Page, PageFormat, Rotation, Slot};
 use collage_core::options::{CollageOptions, PageMm};
-use collage_core::render::{self, OutputFormat, PageBorder};
+use collage_core::render::{self, OutputFormat, PageBorder, TileJob};
 use collage_core::source::{self, BytesSource, DecodeLimits};
+use image::RgbImage;
+use serde::Deserialize;
 use serde_json::json;
 use wasm_bindgen::prelude::*;
 
@@ -268,33 +274,15 @@ impl Session {
     /// # Output
     /// JPEG, PNG or AVIF bytes (depending on `output`), or a reason when the export failed.
     pub fn render(&self, output: &str) -> Result<Vec<u8>, JsValue> {
-        let format = OutputFormat::from_slug(output)
-            .ok_or_else(|| js_error(format!("unknown output `{output}`; use jpeg, png or avif")))?;
-        if !format.is_available() {
-            return Err(js_error(format!(
-                "this build has no {} encoder; use one of jpeg, png or avif",
-                format.slug()
-            )));
-        }
+        let format = output_format(output)?;
         if self.layout.is_empty() || self.aspects.is_empty() {
             return Err(js_error(
                 "add at least one photo before exporting".to_string(),
             ));
         }
 
-        let source = BytesSource::with_limits(
-            &self.photos,
-            Some(MAX_DECODE_EDGE),
-            DecodeLimits::new(source::MAX_PHOTO_SIDE, MAX_DECODE_BYTES),
-        );
         let jobs = render::jobs_for(&self.layout, &self.rotations);
-        let outcome = render::render_collage(
-            &jobs,
-            &source,
-            self.options.canvas_px(),
-            self.options.border,
-            |_, _| {},
-        );
+        let outcome = compose_page(&self.photos, &jobs, self.options.canvas_px(), self.options.border);
         if !outcome.failures.is_empty() {
             log::warn!("{}", outcome.failures.join("; "));
         }
@@ -379,6 +367,282 @@ impl Session {
             "warnings": self.options.warnings(self.aspects.len()),
         })
     }
+}
+
+/// A stateless page exporter, for rendering the page off the main thread.
+///
+/// The editor keeps its [`Session`] on the main thread because every gesture needs the layout
+/// immediately. An export is the opposite: it runs for seconds (a 300 PPI AVIF page takes several
+/// seconds on one core) and doing that on the main thread freezes the tab. This type is the
+/// worker-side half of the split: it holds nothing but the compressed photos and the page being
+/// built, takes the geometry from the caller and never touches a [`Layout`].
+///
+/// # What it does
+/// [`Exporter::compose`] decodes and composites a page from a *request* — the pixel geometry the
+/// main thread already painted — and [`Exporter::encode`] turns that page into file bytes. Splitting
+/// the two is what lets the UI say "compositing" and then "encoding" instead of hanging.
+///
+/// # How to use
+/// ```js
+/// const exporter = new Exporter();
+/// photos.forEach((bytes) => exporter.add_photo(bytes)); // in session order
+/// exporter.compose(requestJson);                        // decode + composite the page
+/// const avif = exporter.encode("avif");                 // encode the composed page
+/// ```
+///
+/// The request is the geometry of one export:
+/// ```json
+/// {
+///   "canvas": { "width": 2913, "height": 3508 },
+///   "dpi": 300,
+///   "border": "white",
+///   "jobs": [
+///     { "photo": 0, "x": 0, "y": 0, "w": 1200, "h": 900,
+///       "zoom": 1.0, "pan_x": 0.5, "pan_y": 0.5, "rotation": 0 }
+///   ]
+/// }
+/// ```
+#[wasm_bindgen]
+pub struct Exporter {
+    photos: Vec<Vec<u8>>,
+    page: Option<RgbImage>,
+    dpi: u32,
+}
+
+#[wasm_bindgen]
+impl Exporter {
+    /// An exporter with no photos and no page.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Exporter {
+        install_panic_hook();
+        Exporter {
+            photos: Vec::new(),
+            page: None,
+            dpi: 300,
+        }
+    }
+
+    /// Keep one photo's compressed bytes and return its index.
+    ///
+    /// The bytes are stored verbatim: the exporter renders the geometry it is given, so it never
+    /// needs a photo's aspect ratio and never spends the decode budget until [`Self::compose`].
+    pub fn add_photo(&mut self, bytes: &[u8]) -> usize {
+        self.photos.push(bytes.to_vec());
+        self.photos.len() - 1
+    }
+
+    /// Drop every photo (and the composed page) — used when the editor's photo set changes.
+    pub fn clear_photos(&mut self) {
+        self.photos.clear();
+        self.page = None;
+    }
+
+    /// Number of photos held, so the caller can check it agrees with the request.
+    pub fn photo_count(&self) -> usize {
+        self.photos.len()
+    }
+
+    /// Composite the page described by `request_json` (see the type docs for the shape).
+    ///
+    /// # Output
+    /// A JSON array of the cells that could not be rendered (empty when everything worked), or a
+    /// reason when the request itself is unusable. The composed page is kept for [`Self::encode`].
+    pub fn compose(&mut self, request_json: &str) -> Result<String, JsValue> {
+        let request: ExportRequest = serde_json::from_str(request_json)
+            .map_err(|error| js_error(format!("export request must be JSON ({error})")))?;
+        let (width, height) = (request.canvas.width.max(1), request.canvas.height.max(1));
+        let largest = max_canvas_side();
+        if width > largest || height > largest {
+            return Err(js_error(format!(
+                "the export request asks for {width}×{height} px; the engine's largest page is \
+                 {largest} px per side"
+            )));
+        }
+        let border = PageBorder::from_slug(&request.border).ok_or_else(|| {
+            js_error(format!(
+                "unknown page border `{}`; use white or black",
+                request.border
+            ))
+        })?;
+        let jobs = request
+            .jobs_to_tiles(self.photos.len(), (width, height))
+            .map_err(js_error)?;
+        if jobs.is_empty() {
+            return Err(js_error(
+                "the export request has no cells to render".to_string(),
+            ));
+        }
+
+        log::info!(
+            "web export: {} cells on {width}×{height} px at {} PPI",
+            jobs.len(),
+            request.dpi
+        );
+        let outcome = compose_page(&self.photos, &jobs, (width, height), border);
+        if !outcome.failures.is_empty() {
+            log::warn!("{}", outcome.failures.join("; "));
+        }
+        self.page = Some(outcome.canvas);
+        self.dpi = request.dpi;
+        Ok(json!(outcome.failures).to_string())
+    }
+
+    /// Encode the page built by [`Self::compose`] and return the file bytes.
+    ///
+    /// The composed page is released once it has been written: at 300 PPI it is tens of megabytes,
+    /// and the caller composites again for another format rather than parking that much memory in a
+    /// worker that may sit idle for minutes.
+    ///
+    /// # Output
+    /// JPEG, PNG or AVIF bytes, or a reason when the page is missing or the encoder failed.
+    pub fn encode(&mut self, output: &str) -> Result<Vec<u8>, JsValue> {
+        let format = output_format(output)?;
+        let page = self
+            .page
+            .take()
+            .ok_or_else(|| js_error("compose the page before encoding it".to_string()))?;
+        render::encode_image(&page, format, self.dpi).map_err(js_error)
+    }
+}
+
+impl Default for Exporter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The geometry of one export, as sent by the browser's export worker.
+#[derive(Deserialize)]
+struct ExportRequest {
+    canvas: CanvasSize,
+    #[serde(default = "default_dpi")]
+    dpi: u32,
+    #[serde(default = "default_border")]
+    border: String,
+    jobs: Vec<ExportJob>,
+}
+
+impl ExportRequest {
+    /// Turn the request's cells into render jobs, refusing everything a validated session could not
+    /// have produced: a photo index the exporter was never given, or a cell that hangs off the page.
+    fn jobs_to_tiles(
+        &self,
+        photo_count: usize,
+        canvas: (u32, u32),
+    ) -> Result<Vec<TileJob>, String> {
+        let (page_width, page_height) = (u64::from(canvas.0), u64::from(canvas.1));
+        self.jobs
+            .iter()
+            .enumerate()
+            .map(|(index, job)| {
+                if job.photo >= photo_count {
+                    return Err(format!(
+                        "cell {} wants photo {} but only {photo_count} were sent",
+                        index + 1,
+                        job.photo
+                    ));
+                }
+                // `u64` arithmetic: a request is untrusted input, and the sum may not overflow.
+                if u64::from(job.x) + u64::from(job.w) > page_width
+                    || u64::from(job.y) + u64::from(job.h) > page_height
+                {
+                    return Err(format!(
+                        "cell {} ({}×{} at {},{}) is outside the {}×{} page",
+                        index + 1,
+                        job.w,
+                        job.h,
+                        job.x,
+                        job.y,
+                        canvas.0,
+                        canvas.1
+                    ));
+                }
+                let mut crop = Crop::centred();
+                crop.set_zoom(job.zoom);
+                crop.pan = (job.pan_x.clamp(0.0, 1.0), job.pan_y.clamp(0.0, 1.0));
+                Ok(TileJob {
+                    photo: job.photo,
+                    slot: Slot {
+                        x: job.x,
+                        y: job.y,
+                        w: job.w,
+                        h: job.h,
+                    },
+                    crop,
+                    rotation: Rotation::from_quarter_turns(job.rotation),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The largest page the engine can produce, in pixels: its longest page at its highest PPI.
+///
+/// A [`Session`] can never exceed this because its options are validated first; a request that
+/// arrives as JSON gets the same bound, so a stale or hand-written one cannot ask the wasm
+/// allocator for more than the engine itself would.
+fn max_canvas_side() -> u32 {
+    (layout::MAX_PAGE_MM / 25.4 * layout::MAX_DPI as f32).ceil() as u32
+}
+
+/// Pixel size of the page being exported.
+#[derive(Deserialize)]
+struct CanvasSize {
+    width: u32,
+    height: u32,
+}
+
+/// One cell of an export request: where it goes, which photo it shows and how it is framed.
+#[derive(Deserialize)]
+struct ExportJob {
+    photo: usize,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    rotation: u8,
+}
+
+fn default_dpi() -> u32 {
+    300
+}
+
+fn default_border() -> String {
+    "white".to_string()
+}
+
+/// Decode, crop, resample and composite every job onto a fresh page.
+///
+/// Shared by [`Session::render`] and [`Exporter::compose`] so the preview, the in-page export and
+/// the worker export can never disagree about a single pixel.
+fn compose_page(
+    photos: &[Vec<u8>],
+    jobs: &[TileJob],
+    canvas: (u32, u32),
+    border: PageBorder,
+) -> render::RenderOutcome {
+    let source = BytesSource::with_limits(
+        photos,
+        Some(MAX_DECODE_EDGE),
+        DecodeLimits::new(source::MAX_PHOTO_SIDE, MAX_DECODE_BYTES),
+    );
+    render::render_collage(jobs, &source, canvas, border, |_, _| {})
+}
+
+/// Parse an output slug and refuse encoders this build was compiled without.
+fn output_format(output: &str) -> Result<OutputFormat, JsValue> {
+    let format = OutputFormat::from_slug(output)
+        .ok_or_else(|| js_error(format!("unknown output `{output}`; use jpeg, png or avif")))?;
+    if !format.is_available() {
+        return Err(js_error(format!(
+            "this build has no {} encoder; use one of jpeg, png or avif",
+            format.slug()
+        )));
+    }
+    Ok(format)
 }
 
 /// The engine version, shown in the web app's footer.
@@ -684,6 +948,167 @@ mod tests {
         let avif = session.render("avif").expect("avif should encode");
         assert_eq!(&avif[4..8], b"ftyp", "missing the ISO-BMFF box header");
         assert_eq!(&avif[8..12], b"avif", "not the AVIF brand");
+    }
+
+    /// The exporter the worker uses must produce exactly the bytes the in-page session does, for
+    /// the same page: it is the same renderer fed with the snapshot's geometry.
+    #[test]
+    fn exporter_matches_the_session_render() {
+        let mut session = Session::new(r#"{"dpi":80,"seed":9,"border":"black"}"#).unwrap();
+        let mut photos = Vec::new();
+        for (width, height, colour) in [(200u32, 100u32, [200, 30, 60]), (100, 200, [20, 120, 90])] {
+            let mut bytes = Vec::new();
+            image::RgbImage::from_pixel(width, height, image::Rgb(colour))
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+            session.add_photo(&bytes).unwrap();
+            photos.push(bytes);
+        }
+        session.new_layout("9").unwrap();
+        session.rotate(0);
+        session.set_crop(1, 2.0, 0.25, 0.75);
+
+        let snapshot: serde_json::Value = serde_json::from_str(&session.snapshot()).unwrap();
+        let request = request_from_snapshot(&snapshot);
+
+        let mut exporter = Exporter::new();
+        for bytes in &photos {
+            exporter.add_photo(bytes);
+        }
+        assert_eq!(exporter.photo_count(), 2);
+        let failures = exporter.compose(&request).expect("compose should succeed");
+        assert_eq!(failures, "[]", "no cell should fail to render");
+
+        // JPEG is the one encoder whose bytes depend on the DPI tag, so it is checked too.
+        for output in ["png", "avif", "jpeg"] {
+            exporter.compose(&request).expect("compose should succeed");
+            assert_eq!(
+                exporter.encode(output).unwrap(),
+                session.render(output).unwrap(),
+                "{output} bytes must match the session"
+            );
+        }
+    }
+
+    /// Removing a cell renumbers the photos; the worker is sent the same order, so the bytes must
+    /// still match afterwards — this is the one flow where an index could quietly drift.
+    #[test]
+    fn exporter_matches_the_session_after_a_removal() {
+        let mut session = Session::new(r#"{"dpi":72,"seed":11}"#).unwrap();
+        let mut photos = Vec::new();
+        for (width, height, colour) in [(160u32, 90u32, [10, 200, 30]), (90, 160, [220, 20, 20])] {
+            let mut bytes = Vec::new();
+            image::RgbImage::from_pixel(width, height, image::Rgb(colour))
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+            session.add_photo(&bytes).unwrap();
+            photos.push(bytes);
+        }
+        session.new_layout("11").unwrap();
+
+        let removed = session.layout.slots.len() as u32 - 1;
+        let removed_photo = {
+            let snapshot: serde_json::Value = serde_json::from_str(&session.snapshot()).unwrap();
+            snapshot["slots"][removed as usize]["photo"].as_u64().unwrap() as usize
+        };
+        session.remove_slot(removed as usize);
+        let remaining: Vec<Vec<u8>> = photos
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != removed_photo)
+            .map(|(_, bytes)| bytes.clone())
+            .collect();
+
+        let snapshot: serde_json::Value = serde_json::from_str(&session.snapshot()).unwrap();
+        let request = request_from_snapshot(&snapshot);
+        let mut exporter = Exporter::new();
+        for bytes in &remaining {
+            exporter.add_photo(bytes);
+        }
+        exporter.compose(&request).expect("compose should succeed");
+        assert_eq!(
+            exporter.encode("png").unwrap(),
+            session.render("png").unwrap(),
+            "the remaining photo must still land in the same cell"
+        );
+    }
+
+    /// A request naming a photo the exporter never received is refused instead of rendering a hole.
+    #[test]
+    fn exporter_refuses_unknown_photos_and_empty_pages() {
+        let mut exporter = Exporter::new();
+        assert!(exporter.encode("png").is_err(), "nothing is composed yet");
+        assert!(
+            exporter
+                .compose(r#"{"canvas":{"width":40,"height":40},"jobs":[]}"#)
+                .is_err(),
+            "an empty page is not an export"
+        );
+
+        let request = r#"{"canvas":{"width":40,"height":40},"dpi":72,"border":"white",
+            "jobs":[{"photo":0,"x":0,"y":0,"w":40,"h":40,"zoom":1.0,"pan_x":0.5,
+            "pan_y":0.5,"rotation":0}]}"#;
+        assert!(exporter.compose(request).is_err(), "no photo was sent");
+        assert!(exporter.compose("not json").is_err());
+
+        let mut bytes = Vec::new();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        exporter.add_photo(&bytes);
+        assert_eq!(exporter.compose(request).unwrap(), "[]");
+        assert!(exporter.encode("webp").is_err(), "webp is not an output");
+        assert!(exporter.encode("png").is_ok());
+
+        // A cell hanging off the page, or a page larger than the engine can make, is refused rather
+        // than handed to the allocator: the geometry arrives as JSON, so it is untrusted input.
+        let outside = r#"{"canvas":{"width":40,"height":40},"dpi":72,
+            "jobs":[{"photo":0,"x":30,"y":0,"w":40,"h":40,"zoom":1.0,"pan_x":0.5,
+            "pan_y":0.5,"rotation":0}]}"#;
+        assert!(exporter.compose(outside).is_err(), "the cell is outside the page");
+
+        let huge = r#"{"canvas":{"width":90000,"height":90000},"dpi":1200,
+            "jobs":[{"photo":0,"x":0,"y":0,"w":10,"h":10,"zoom":1.0,"pan_x":0.5,
+            "pan_y":0.5,"rotation":0}]}"#;
+        assert!(exporter.compose(huge).is_err(), "that page is bigger than the engine's limit");
+    }
+
+    /// Build the export request the browser sends, from a snapshot — the contract both halves share.
+    fn request_from_snapshot(snapshot: &serde_json::Value) -> String {
+        let jobs: Vec<serde_json::Value> = snapshot["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|slot| {
+                json!({
+                    "photo": slot["photo"],
+                    "x": slot["rect"]["x"],
+                    "y": slot["rect"]["y"],
+                    "w": slot["rect"]["w"],
+                    "h": slot["rect"]["h"],
+                    "zoom": slot["crop"]["zoom"],
+                    "pan_x": slot["crop"]["pan"][0],
+                    "pan_y": slot["crop"]["pan"][1],
+                    "rotation": slot["rotation"],
+                })
+            })
+            .collect();
+        json!({
+            "canvas": snapshot["canvas"],
+            "dpi": snapshot["options"]["dpi"],
+            "border": snapshot["options"]["border"],
+            "jobs": jobs,
+        })
+        .to_string()
     }
 
     /// The standalone crop helper agrees with the renderer's UV quad.

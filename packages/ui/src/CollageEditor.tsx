@@ -9,9 +9,10 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from "react";
 
 import { CanvasStage, type Status } from "./CanvasStage";
+import { ExportOverlay } from "./ExportOverlay";
 import { StatusBar, type LogEntry } from "./StatusBar";
 import { Toolbar } from "./Toolbar";
-import type { Engine, Options, OutputSlug, Snapshot } from "./types";
+import type { Engine, ExportProgress, Options, OutputSlug, Snapshot } from "./types";
 import "./editor.css";
 
 /** Props for {@link CollageEditor}. */
@@ -134,6 +135,8 @@ export function CollageEditor({
   const [status, setStatus] = useState<Status>(welcomeStatus);
   const [log, setLog] = useState<LogEntry[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const [exportStartedAt, setExportStartedAt] = useState(0);
   const [dropping, setDropping] = useState(false);
   const [outputFormat, setOutputFormat] = useState<OutputSlug>("jpeg");
   const [logOpen, setLogOpen] = useState(false);
@@ -271,20 +274,38 @@ export function CollageEditor({
   const exportPage = useCallback(async () => {
     if (busy) return;
     const current = engine.snapshot();
-    setBusy("Rendering the page…");
+    const startedAt = performance.now();
+    setBusy("Exporting the page…");
+    setExportStartedAt(startedAt);
+    setExportProgress({
+      stage: "compose",
+      message: `Compositing ${current.canvas.width} × ${current.canvas.height} px…`,
+      detail: "Decoding the photos and resampling them into their cells.",
+    });
     logLine(
       "info",
       `Rendering ${current.canvas.width} × ${current.canvas.height} px at ${current.options.dpi} PPI (${outputFormat.toUpperCase()})…`,
     );
-    // Let the busy state paint before the synchronous wasm render starts.
+    // Let the busy state paint before the render starts: an engine without a worker blocks here.
     await new Promise((resolve) => setTimeout(resolve, 30));
+
+    // The engine reports the phase it enters; log each new one so the log explains a long export.
+    // Compositing was already announced above, so the first line it reports is the one after it.
+    let reported: ExportProgress["stage"] | null = "compose";
+    const onProgress = (progress: ExportProgress) => {
+      setExportProgress(progress);
+      if (progress.stage !== reported) {
+        reported = progress.stage;
+        logLine("info", progress.message);
+      }
+    };
+
     try {
-      const started = performance.now();
-      const { blob, filename } = await engine.render(outputFormat);
+      const { blob, filename } = await engine.render(outputFormat, onProgress);
       download(blob, filename);
       report({
         kind: "success",
-        text: `Exported ${filename} (${formatBytes(blob.size)}) in ${((performance.now() - started) / 1000).toFixed(1)} s.`,
+        text: `Exported ${filename} (${formatBytes(blob.size)}) in ${((performance.now() - startedAt) / 1000).toFixed(1)} s.`,
         hint: "The file is in your downloads folder.",
       });
     } catch (error) {
@@ -294,6 +315,7 @@ export function CollageEditor({
         hint: String(error),
       });
     } finally {
+      setExportProgress(null);
       setBusy(null);
     }
   }, [busy, engine, logLine, outputFormat, report]);
@@ -377,6 +399,10 @@ export function CollageEditor({
       />
 
       {busy && <div className="pc-statusbar pc-busy">{busy}</div>}
+
+      {exportProgress && (
+        <ExportOverlay progress={exportProgress} startedAt={exportStartedAt} />
+      )}
 
       <StatusBar
         status={status}

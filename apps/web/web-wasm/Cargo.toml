@@ -21,6 +21,8 @@ wasm-opt = false
 # No rayon (single-threaded wasm). AVIF is on: the editor offers JPEG, PNG and AVIF downloads, so the
 # browser build ships the same three encoders as the desktop and the REST API.
 collage-core = { workspace = true, default-features = false, features = ["avif"] }
+# The composed page an `Exporter` holds between `compose` and `encode` is an `RgbImage`.
+image.workspace = true
 wasm-bindgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,6 +30,3 @@ log.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook.workspace = true
-
-[dev-dependencies]
-image.workspace = true

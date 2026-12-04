@@ -13,6 +13,8 @@ export { Toolbar } from "./Toolbar";
 export type { ToolbarProps } from "./Toolbar";
 export { StatusBar } from "./StatusBar";
 export type { StatusBarProps, LogEntry } from "./StatusBar";
+export { ExportOverlay } from "./ExportOverlay";
+export type { ExportOverlayProps } from "./ExportOverlay";
 export { SwapIcon, ZoomIcon, MoveIcon, RotateIcon, PlusIcon } from "./icons";
 export * from "./geometry";
 export type * from "./types";

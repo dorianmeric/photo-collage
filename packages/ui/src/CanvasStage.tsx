@@ -791,6 +791,9 @@ export function CanvasStage(props: CanvasStageProps) {
       ) {
         return;
       }
+      // An export in progress owns the session: mutating it now would export the page the user is
+      // no longer looking at, and the worker's photo list would change under it.
+      if (disabled) return;
       if (
         (event.key === "Delete" || event.key === "Backspace") &&
         selected !== null &&
@@ -808,7 +811,7 @@ export function CanvasStage(props: CanvasStageProps) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selected, snapshot.slots.length, engine, onSelect, onRefresh, onStatus]);
+  }, [disabled, selected, snapshot.slots.length, engine, onSelect, onRefresh, onStatus]);
 
   useEffect(() => {
     if (!menu) return;

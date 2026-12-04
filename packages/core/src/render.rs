@@ -535,10 +535,17 @@ const JPEG_QUALITY: u8 = 95;
 #[cfg(feature = "avif")]
 const AVIF_QUALITY: u8 = 90;
 
-/// AVIF encoder speed (1-10, 10 fastest). 6 keeps a 300 PPI A4 page to a few seconds on a
-/// desktop while still compressing well; the encoder is multithreaded.
+/// AVIF encoder speed (1-10, 10 fastest).
+///
+/// The preset is the file-size/speed dial of rav1e, and the top of the range is what makes AVIF
+/// usable in a browser: the wasm build has a single core and no assembly (no `asm` on
+/// `wasm32`), so it encodes a 300 PPI A4 page — 2913 × 3508 px — alone on one core. Measured on
+/// that page (one thread, to match wasm): speed 6 takes ~29 s, speed 10 takes ~6.5 s and writes
+/// ~1.5 % more bytes at the same [`AVIF_QUALITY`]. Speed 9 still takes ~12 s, so 10 is the only
+/// preset that turns a "the tab froze" pause into a short wait. Desktop and API exports gain the
+/// same factor across their cores.
 #[cfg(feature = "avif")]
-const AVIF_SPEED: u8 = 6;
+const AVIF_SPEED: u8 = 10;
 
 /// Image container the page is written as.
 ///

@@ -232,21 +232,6 @@ npm run build      # static site in apps/web/ui/dist
 npm run preview    # serve the built site locally
 ```
 
-The web editor has the same gestures as the desktop: drop photos or folders, New Layout, Shuffle,
-format / orientation / border / margin / gap / PPI, the four photo buttons, click-to-swap, Delete,
-border drags, page-edge drags into a free-form sheet, and Export (a direct download at the chosen
-PPI, as JPEG, PNG or AVIF). The preview scales to fill the window (whichever axis is the limit), the
-toolbar carries the PhotoCollage brand, and the photo buttons stay put while you use them.
-Everything runs in the browser: the wasm module renders the page locally and nothing is uploaded.
-
-On a touch screen there is no hover, so **tapping a photo selects it and its four buttons appear on
-that photo** (with larger targets to suit a finger); tapping another photo selects that one, and
-swapping stays on the ⇄ button. The footer links the version to the source on GitHub.
-
-The browser editor never uploads anything, but it is still careful with what it is handed: a photo
-above 20 000 px per side is refused when it is added, and the decoder is capped at 384 MB of decoded
-pixels so a decompression bomb fails the export with a message instead of aborting the wasm module.
-
 `apps/web/ui/dist` is a plain static folder — host it anywhere. The quickest local try is
 `run-web.ps1`, which builds it and serves it with `vite preview` (static only, no API):
 
@@ -553,8 +538,9 @@ PPI meaningful for every format. Any other size is one drag away (or one `page_w
 returns to a named format without disturbing the grid.
 
 Rough cost per export (6-photo page, release build): 150 PPI ≈ 0.5 s / 130 KB, 300 PPI ≈ 1 s /
-370 KB, 600 PPI ≈ 2.5 s / 1.2 MB, 1200 PPI ≈ 10 s / 4 MB (A4 portrait). The page alone is ~25 MB of
-RAM at 300 PPI and ~400 MB at 1200 PPI, which is why every front-end warns above 600.
+370 KB, 600 PPI ≈ 2.5 s / 1.2 MB, 1200 PPI ≈ 10 s / 4 MB (A4 portrait, JPEG — AVIF is a few
+seconds slower and several times smaller; in the browser it is encoded in a worker). The page alone
+is ~25 MB of RAM at 300 PPI and ~400 MB at 1200 PPI, which is why every front-end warns above 600.
 
 ## How it works
 
@@ -569,7 +555,10 @@ packages/utils/src/paths.rs    export filenames, extension rules, folder scannin
 apps/gui/src/app.rs            eframe/egui front-end: preview, interactions, export, panels
 apps/cli/src/main.rs           headless export: probe headers, render, write
 apps/api/src/routes.rs         actix-web handlers: options, layout, collage
-apps/web/web-wasm/src/lib.rs   Session: layout + gestures + export, JSON snapshots
+apps/web/web-wasm/src/lib.rs   Session: layout + gestures + export, JSON snapshots; Exporter: page
+                               from a rectangle list, for the export worker
+apps/web/ui/src/engine.ts      the wasm Engine: snapshots, photo bitmaps, worker-or-main export
+apps/web/ui/src/export-worker.ts  composites and encodes an export off the main thread
 packages/ui/src/CanvasStage.tsx  canvas painting and every browser gesture
 ```
 
@@ -619,6 +608,9 @@ which keeps the commit path a single `Layout::swap` call.
   *output* format only: `image` encodes it with a pure Rust encoder but decoding AVIF inputs would
   need a C decoder, which this project deliberately does not pull in. Dropping the AVIF encoder out
   of a custom wasm build is a `default-features = false` away in `apps/web/web-wasm/Cargo.toml`.
+  AVIF is encoded at rav1e's fastest preset (speed 10, quality 90): on one core that is ~6 s for an
+  A4 page where the old preset took ~29 s, for ~1.5 % more bytes. The browser has one core and no
+  assembly, so the preset is the only real dial there is.
 - The web build decodes photos at a maximum long edge of 4000 px per export tile to keep wasm memory
   bounded; the desktop and the API use the original pixels.
 - Exporting from the desktop always goes through the save dialog; `photo-collage-cli` replaces

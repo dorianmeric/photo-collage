@@ -155,6 +155,22 @@ export interface ExportResult {
 }
 
 /**
+ * What an export is doing right now, so the UI can report progress instead of appearing frozen.
+ *
+ * An engine reports the phase it entered; it does not have to measure anything. Encoding is one
+ * call into a native encoder with no checkpoints, so the phases — not percentages — are what a
+ * caller can honestly display, and the UI animates an indeterminate bar inside each of them.
+ */
+export interface ExportProgress {
+  /** Which phase this is, in order: the page is composited, then the file is encoded. */
+  stage: "compose" | "encode";
+  /** One line for the user, e.g. `Encoding AVIF…`. */
+  message: string;
+  /** Optional second line: why this phase takes as long as it does. */
+  detail?: string;
+}
+
+/**
  * Everything the UI needs from a collage engine.
  *
  * All mutating methods are synchronous and return the new state through {@link Engine.snapshot},
@@ -181,7 +197,14 @@ export interface Engine {
   setPageMm(widthMm: number, heightMm: number): void;
   usePreset(): void;
 
-  render(output: OutputSlug): Promise<ExportResult>;
+  /**
+   * Render and encode the page for download.
+   *
+   * `onProgress` is called as the export enters each phase, so a caller can show that the page is
+   * working rather than frozen. It must be cheap: an engine that renders on the main thread calls
+   * it before the blocking encode starts, not during it.
+   */
+  render(output: OutputSlug, onProgress?: (progress: ExportProgress) => void): Promise<ExportResult>;
 
   /** The decoded preview for photo `index`, or `null` while it is still loading. */
   photoImage(index: number): CanvasImageSource | null;
