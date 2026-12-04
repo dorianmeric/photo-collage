@@ -299,6 +299,13 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
+  /* A tap must be a *click*, not the start of a double-tap zoom, or the item's action never runs. */
+  touch-action: manipulation;
+}
+
+.pc-menu button:disabled {
+  color: var(--pc-muted);
+  cursor: default;
 }
 
 .pc-menu button:hover {

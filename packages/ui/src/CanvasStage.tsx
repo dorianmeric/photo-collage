@@ -250,6 +250,7 @@ export function CanvasStage(props: CanvasStageProps) {
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const pressedSlot = useRef<number | null>(null);
@@ -935,9 +936,26 @@ export function CanvasStage(props: CanvasStageProps) {
 
   useEffect(() => {
     if (!menu) return;
-    const close = () => setMenu(null);
+    const close = (event: PointerEvent) => {
+      // A press *inside* the menu belongs to the item under it: closing on pointerdown would unmount
+      // the button before the click that runs the action is dispatched, so the menu vanished and the
+      // action never happened (every tap on a phone, and a click with a mouse too).
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      setMenu(null);
+    };
     window.addEventListener("pointerdown", close);
     return () => window.removeEventListener("pointerdown", close);
+  }, [menu]);
+
+  // A long press near the edge of a phone screen would otherwise push "Delete photo" off the
+  // bottom-right corner, where it cannot be tapped at all. Keep the whole menu in view instead.
+  useLayoutEffect(() => {
+    const element = menuRef.current;
+    if (!menu || !element) return;
+    const rect = element.getBoundingClientRect();
+    const x = Math.max(8, Math.min(menu.x, window.innerWidth - rect.width - 8));
+    const y = Math.max(8, Math.min(menu.y, window.innerHeight - rect.height - 8));
+    if (x !== menu.x || y !== menu.y) setMenu({ ...menu, x, y });
   }, [menu]);
 
   const onContextMenu = (event: ReactPointerEvent<HTMLCanvasElement> | React.MouseEvent) => {
@@ -945,6 +963,9 @@ export function CanvasStage(props: CanvasStageProps) {
     // The menu owns the moment: an armed swap would otherwise swallow the press that picks a menu
     // item, and the strip stays hidden while it is open.
     setPendingSwap(null);
+    // The press that opened this menu is not a click: its release must not run the cell click logic
+    // and undo the selection the menu just made.
+    pressedSlot.current = null;
     const position = point(event);
     const slot = slotAt(snapshot, position.x, position.y);
     if (!slot) {
@@ -1131,7 +1152,7 @@ export function CanvasStage(props: CanvasStageProps) {
       {dropping && <div className="pc-drop-overlay">Drop to add these photos</div>}
 
       {menu && (
-        <div className="pc-menu" style={{ left: menu.x, top: menu.y }}>
+        <div className="pc-menu" ref={menuRef} style={{ left: menu.x, top: menu.y }}>
           <button
             type="button"
             onClick={() => {
