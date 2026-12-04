@@ -11,9 +11,11 @@
  * | where | what happens |
  * | --- | --- |
  * | hover or tap a cell | four buttons appear: swap, zoom, move, rotate |
+ * | click ⇄ then a photo | the button stays pressed; the next photo clicked trades places |
+ * | press ⇄ and drag onto a photo | the same swap without the second click |
  * | hover a border | it turns light blue; drag to re-flow the two sides |
  * | hover the page edge | the sheet can be dragged into a free-form size |
- * | click a photo, then another | swap them (a mouse; a finger just selects, see below) |
+ * | click a photo | select it (or clear the selection); clicks never swap |
  * | right-click a photo | reset framing / delete |
  * | Delete / Backspace | delete the selected photo |
  * | Escape | cancel the gesture in progress |
@@ -58,6 +60,12 @@ export interface Status {
   hint?: string;
 }
 
+/** A swap in flight: from which cell, and onto which cell (if the pointer found one yet). */
+interface SwapView {
+  source: number;
+  target: number | null;
+}
+
 /** What the pointer is over, when nothing is being dragged. */
 type Hover =
   | { kind: "slot"; slot: number }
@@ -91,7 +99,16 @@ type Gesture =
       cssPerMmY: number;
       moved: boolean;
     }
-  | { kind: "swap"; source: number; target: number | null }
+  | {
+      kind: "swap";
+      source: number;
+      target: number | null;
+      /** Where the press started, and whether the pointer left it — a press that never moved is a
+       * click, which arms the button instead of dragging. */
+      startClientX: number;
+      startClientY: number;
+      moved: boolean;
+    }
   | {
       kind: "zoom";
       slot: number;
@@ -165,15 +182,26 @@ function sameHover(a: Hover, b: Hover): boolean {
 }
 
 /** The photo a cell shows, including an uncommitted swap preview. */
-function previewPhoto(slot: SlotView, snapshot: Snapshot, gesture: Gesture | null): number {
-  if (gesture?.kind !== "swap" || gesture.target === null) return slot.photo;
-  if (slot.slot === gesture.source) {
-    return snapshot.slots[gesture.target]?.photo ?? slot.photo;
+function previewPhoto(slot: SlotView, snapshot: Snapshot, swap: SwapView | null): number {
+  if (!swap || swap.target === null) return slot.photo;
+  if (slot.slot === swap.source) {
+    return snapshot.slots[swap.target]?.photo ?? slot.photo;
   }
-  if (slot.slot === gesture.target) {
-    return snapshot.slots[gesture.source]?.photo ?? slot.photo;
+  if (slot.slot === swap.target) {
+    return snapshot.slots[swap.source]?.photo ?? slot.photo;
   }
   return slot.photo;
+}
+
+/** What the paint should show as an in-flight swap: an actual drag, or the preview under the
+ * pointer while the button is armed. */
+function swapView(gesture: Gesture | null, pendingSwap: number | null, hover: Hover): SwapView | null {
+  if (gesture?.kind === "swap") return { source: gesture.source, target: gesture.target };
+  if (pendingSwap === null) return null;
+  return {
+    source: pendingSwap,
+    target: hover?.kind === "slot" && hover.slot !== pendingSwap ? hover.slot : null,
+  };
 }
 
 /** The source UV quad for the photo a cell previews. */
@@ -228,6 +256,10 @@ export function CanvasStage(props: CanvasStageProps) {
 
   const [hover, setHover] = useState<Hover>(null);
   const [gesture, setGesture] = useState<Gesture | null>(null);
+  /** An armed swap: the ⇄ button was clicked, so the next cell clicked trades places with it.
+   * Held separately from {@link Gesture} because it outlives the press — the pointer is free to
+   * travel to another photo while the button stays pressed. */
+  const [pendingSwap, setPendingSwap] = useState<number | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; slot: number } | null>(null);
   const [frame, setFrame] = useState({ width: 0, height: 0 });
   const coarse = useCoarsePointer();
@@ -306,7 +338,7 @@ export function CanvasStage(props: CanvasStageProps) {
     context.fillStyle = borderColor(snapshot.options.border);
     context.fillRect(0, 0, backingWidth, backingHeight);
 
-    const swap = gesture?.kind === "swap" ? gesture : null;
+    const swap = swapView(gesture, pendingSwap, hover);
     for (const slot of snapshot.slots) {
       const photoIndex = previewPhoto(slot, snapshot, swap);
       const left = Math.round(slot.rect.x * sx);
@@ -371,6 +403,10 @@ export function CanvasStage(props: CanvasStageProps) {
         rect.h * sy - context.lineWidth,
       );
     };
+    if (swap) {
+      const source = snapshot.slots[swap.source];
+      if (source) outline(source.rect, "#50dc82", 2 * dpr);
+    }
     if (swap && swap.target !== null) {
       const target = snapshot.slots[swap.target];
       if (target) outline(target.rect, "#50dc82", 3 * dpr);
@@ -427,6 +463,7 @@ export function CanvasStage(props: CanvasStageProps) {
     selected,
     hover,
     gesture,
+    pendingSwap,
     scale,
     fitted.width,
     fitted.height,
@@ -456,6 +493,41 @@ export function CanvasStage(props: CanvasStageProps) {
       // Pointer capture is best effort: the drag is also tracked through window listeners below.
     }
   };
+
+  /** Trade the photos of two cells and say so once, whatever started the swap. */
+  const commitSwap = useCallback(
+    (source: number, target: number) => {
+      engine.swap(source, target);
+      setPendingSwap(null);
+      onRefresh();
+      onStatus({
+        kind: "success",
+        text: `Swapped cells ${source + 1} and ${target + 1}.`,
+      });
+    },
+    [engine, onRefresh, onStatus],
+  );
+
+  // An armed swap belongs to one photo list: new photos, a disabled editor or an Escape key all
+  // put it back to rest, so a stale cell index can never move the wrong photo.
+  const slotsSeen = useRef(snapshot.slots.length);
+  useEffect(() => {
+    const count = snapshot.slots.length;
+    const photoListChanged = count !== slotsSeen.current;
+    slotsSeen.current = count;
+    if (pendingSwap === null) return;
+    if (photoListChanged || disabled) {
+      setPendingSwap(null);
+      return;
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setPendingSwap(null);
+      onStatus({ kind: "info", text: "Swap cancelled — nothing was moved." });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pendingSwap, disabled, snapshot.slots.length, onStatus]);
 
   /** How much slack (in CSS px) a cell's framing has on each axis at its current zoom. */
   const slackCss = useCallback(
@@ -577,6 +649,19 @@ export function CanvasStage(props: CanvasStageProps) {
     const position = point(event);
     const grab = 5 * scale;
 
+    // An armed swap takes the press: the cell clicked trades places with its source, and clicking
+    // the source cell itself puts the button back. Borders and the page edge keep their gestures.
+    if (pendingSwap !== null) {
+      const clicked = slotAt(snapshot, position.x, position.y);
+      if (clicked && clicked.slot !== pendingSwap) {
+        event.preventDefault();
+        pressedSlot.current = null;
+        commitSwap(pendingSwap, clicked.slot);
+        return;
+      }
+      if (clicked) setPendingSwap(null);
+    }
+
     const divider = dividerAt(snapshot, position.x, position.y, grab);
     if (divider) {
       event.preventDefault();
@@ -613,7 +698,11 @@ export function CanvasStage(props: CanvasStageProps) {
     const slot = slotAt(snapshot, position.x, position.y);
     pressedSlot.current = slot ? slot.slot : null;
     setMenu(null);
-    if (!slot) onSelect(null);
+    if (!slot) {
+      // Pressing the page around the cells drops the armed swap too, like any other toggle.
+      setPendingSwap(null);
+      onSelect(null);
+    }
   };
 
   const onPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -650,18 +739,9 @@ export function CanvasStage(props: CanvasStageProps) {
       onSelect(null);
       return;
     }
-    if (selected !== null && selected !== pressed && !coarse) {
-      engine.swap(selected, pressed);
-      onSelect(null);
-      onRefresh();
-      onStatus({
-        kind: "success",
-        text: `Swapped cells ${selected + 1} and ${pressed + 1}.`,
-      });
-      return;
-    }
-    // Clicking the selected cell again clears the selection. On a touch screen every tap is a
-    // selection too: with no hover, swapping stays on the ⇄ button so the tap can open the toolbar.
+    // A click only ever selects: swapping is the ⇄ button's job (armed by a click or dragged onto
+    // another photo), so a click sequence can never move a photo by accident. Clicking the selected
+    // cell again clears the selection.
     onSelect(selected === pressed ? null : pressed);
   };
 
@@ -676,8 +756,16 @@ export function CanvasStage(props: CanvasStageProps) {
     event.stopPropagation();
     onSelect(slot.slot);
     if (kind === "swap") {
-      setGesture({ kind: "swap", source: slot.slot, target: null });
+      setGesture({
+        kind: "swap",
+        source: slot.slot,
+        target: null,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        moved: false,
+      });
     } else if (kind === "zoom") {
+      setPendingSwap(null);
       setGesture({
         kind: "zoom",
         slot: slot.slot,
@@ -687,6 +775,7 @@ export function CanvasStage(props: CanvasStageProps) {
         startClientY: event.clientY,
       });
     } else {
+      setPendingSwap(null);
       setGesture({
         kind: "pan",
         slot: slot.slot,
@@ -704,12 +793,20 @@ export function CanvasStage(props: CanvasStageProps) {
 
     const onMove = (event: PointerEvent) => {
       if (gesture.kind === "swap") {
+        // The press becomes a drag as soon as the pointer walks off the button; a press that never
+        // moved is a click, which arms the button for a second click instead.
+        const moved =
+          gesture.moved ||
+          Math.abs(event.clientX - gesture.startClientX) > 3 ||
+          Math.abs(event.clientY - gesture.startClientY) > 3;
         const canvas = canvasRef.current;
         if (!canvas) return;
         const position = canvasPoint(event.clientX, event.clientY, canvas, snapshotRef.current);
         const slot = slotAt(snapshotRef.current, position.x, position.y);
         const target = slot && slot.slot !== gesture.source ? slot.slot : null;
-        if (target !== gesture.target) setGesture({ ...gesture, target });
+        if (target !== gesture.target || moved !== gesture.moved) {
+          setGesture({ ...gesture, target, moved });
+        }
         return;
       }
       if (gesture.kind === "zoom") {
@@ -736,18 +833,31 @@ export function CanvasStage(props: CanvasStageProps) {
     const onUp = () => {
       if (gesture.kind === "swap") {
         if (gesture.target !== null) {
-          engine.swap(gesture.source, gesture.target);
-          onRefresh();
-          onStatus({
-            kind: "success",
-            text: `Swapped cells ${gesture.source + 1} and ${gesture.target + 1}.`,
-          });
-        } else {
-          onStatus({
-            kind: "info",
-            text: "Drag cancelled — drop a photo onto a different photo to swap them.",
-          });
+          commitSwap(gesture.source, gesture.target);
+          setGesture(null);
+          return;
         }
+        if (!gesture.moved) {
+          // Clicked, not dragged: toggle the button so the next photo clicked trades places.
+          const source = gesture.source;
+          const arming = pendingSwap !== source;
+          setPendingSwap(arming ? source : null);
+          setGesture(null);
+          onStatus(
+            arming
+              ? {
+                  kind: "info",
+                  text: `Cell ${source + 1} is armed — click another photo to swap them.`,
+                  hint: "Escape or clicking the same photo cancels.",
+                }
+              : { kind: "info", text: "Swap cancelled — nothing was moved." },
+          );
+          return;
+        }
+        onStatus({
+          kind: "info",
+          text: "Drag cancelled — drop a photo onto a different photo to swap them.",
+        });
       } else if (gesture.kind === "zoom") {
         const crop = snapshotRef.current.slots[gesture.slot]?.crop;
         onStatus({
@@ -775,7 +885,7 @@ export function CanvasStage(props: CanvasStageProps) {
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("keydown", onKey);
     };
-  }, [gesture, engine, onRefresh, onStatus]);
+  }, [gesture, engine, onRefresh, onStatus, commitSwap, pendingSwap]);
 
   // ---------------------------------------------------------------- keyboard + menu
 
@@ -822,6 +932,9 @@ export function CanvasStage(props: CanvasStageProps) {
 
   const onContextMenu = (event: ReactPointerEvent<HTMLCanvasElement> | React.MouseEvent) => {
     event.preventDefault();
+    // The menu owns the moment: an armed swap would otherwise swallow the press that picks a menu
+    // item, and the strip stays hidden while it is open.
+    setPendingSwap(null);
     const position = point(event);
     const slot = slotAt(snapshot, position.x, position.y);
     if (!slot) {
@@ -834,20 +947,26 @@ export function CanvasStage(props: CanvasStageProps) {
 
   // ---------------------------------------------------------------- render
 
-  // Which cell's buttons to show. A gesture in progress wins (so the buttons stay put while a
-  // button is dragged). Then the input decides: a mouse gets the hovered cell and falls back to the
-  // selected one, while a finger (no hover) gets the selected cell — that tap is the only way to
-  // reach the toolbar on a phone.
+  // Which cell's buttons to show. An armed swap wins (the pressed button stays where it was clicked,
+  // so the user can see it while reaching for the second photo), then a gesture in progress (so the
+  // buttons stay put while a button is dragged). Then the input decides: a mouse gets the hovered
+  // cell and falls back to the selected one, while a finger (no hover) gets the selected cell — that
+  // tap is the only way to reach the toolbar on a phone.
   const gestureSlot =
     gesture?.kind === "swap"
       ? snapshot.slots[gesture.source]
       : gesture?.kind === "zoom" || gesture?.kind === "pan"
         ? snapshot.slots[gesture.slot]
         : undefined;
+  const pendingSlot = pendingSwap !== null ? snapshot.slots[pendingSwap] : undefined;
   const hoverSlot = hover?.kind === "slot" ? snapshot.slots[hover.slot] : undefined;
   const selectedSlot = selected !== null ? snapshot.slots[selected] : undefined;
   const stripSlot =
-    gestureSlot ?? (coarse ? (selectedSlot ?? hoverSlot) : (hoverSlot ?? selectedSlot)) ?? null;
+    pendingSlot ??
+    gestureSlot ??
+    (coarse ? (selectedSlot ?? hoverSlot) : (hoverSlot ?? selectedSlot)) ??
+    null;
+  const swapArmed = pendingSwap !== null && pendingSlot !== undefined;
 
   let stripStyle: (CSSProperties & Record<`--pc-${string}`, string | number>) | undefined;
   if (stripSlot && !disabled) {
@@ -878,6 +997,9 @@ export function CanvasStage(props: CanvasStageProps) {
     cursor = hover.axis === "vertical" ? "col-resize" : "row-resize";
   } else if (hover?.kind === "edge") {
     cursor = hover.edge === "left" || hover.edge === "right" ? "col-resize" : "row-resize";
+  } else if (swapArmed && hover?.kind === "slot" && hover.slot !== pendingSwap) {
+    // The armed swap turns the pointer into a "drop here" cue over the photo to trade with.
+    cursor = "copy";
   }
 
   const caption =
@@ -887,11 +1009,13 @@ export function CanvasStage(props: CanvasStageProps) {
         ? "Drag to move the photo inside its frame"
         : gesture?.kind === "swap"
           ? "Drop on another photo to swap"
-          : hover?.kind === "divider"
-            ? "Drag to move this border"
-            : hover?.kind === "edge"
-              ? "Drag to resize the page"
-              : null;
+          : swapArmed
+            ? "Click another photo to swap with this one"
+            : hover?.kind === "divider"
+              ? "Drag to move this border"
+              : hover?.kind === "edge"
+                ? "Drag to resize the page"
+                : null;
 
   return (
     <div
@@ -922,16 +1046,17 @@ export function CanvasStage(props: CanvasStageProps) {
 
         {stripSlot && stripStyle && !menu && (
           <div
-            className="pc-icon-strip"
+            className={`pc-icon-strip ${swapArmed ? "is-armed" : ""}`}
             style={stripStyle}
             onPointerDown={(event) => event.stopPropagation()}
           >
             <button
               type="button"
-              className="pc-icon-btn"
-              title="Swap with another photo — press, drag onto another photo, release"
+              className="pc-icon-btn pc-icon-btn-swap"
+              title="Swap with another photo — click it, then click the other one, or drag onto it"
               aria-label="Swap with another photo"
-              data-active={gesture?.kind === "swap"}
+              aria-pressed={swapArmed || gesture?.kind === "swap"}
+              data-active={swapArmed || gesture?.kind === "swap"}
               onPointerDown={(event) => beginIconGesture(event, stripSlot, "swap")}
             >
               <SwapIcon />

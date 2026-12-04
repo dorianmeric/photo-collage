@@ -236,6 +236,19 @@
   color: #04121b;
 }
 
+/*
+ * An armed swap keeps the strip over its cell so the pressed button stays in sight. The strip itself
+ * must not swallow clicks meant for the photos around it, so only the swap button stays live: it is
+ * the one control that still means something (clicking it again cancels).
+ */
+.pc-icon-strip.is-armed {
+  pointer-events: none;
+}
+
+.pc-icon-strip.is-armed .pc-icon-btn-swap {
+  pointer-events: auto;
+}
+
 .pc-caption {
   position: absolute;
   top: calc(100% + 6px);
