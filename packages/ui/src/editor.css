@@ -286,6 +286,8 @@
   border: 1px solid var(--pc-line);
   background: var(--pc-panel);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+  /* Nothing here scrolls or zooms; the press belongs to the item under it. */
+  touch-action: none;
 }
 
 .pc-menu button {
@@ -299,13 +301,29 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
-  /* A tap must be a *click*, not the start of a double-tap zoom, or the item's action never runs. */
-  touch-action: manipulation;
+  /* A tap must reach the item, not be read as a scroll or a double-tap zoom. */
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .pc-menu button:disabled {
   color: var(--pc-muted);
   cursor: default;
+}
+
+/* A finger needs a real target: 44 px rows instead of the mouse-sized ones. */
+@media (pointer: coarse) {
+  .pc-menu {
+    min-width: 220px;
+    padding: 6px;
+  }
+
+  .pc-menu button {
+    min-height: 44px;
+    padding: 12px;
+    font-size: 15px;
+  }
 }
 
 .pc-menu button:hover {

@@ -66,6 +66,26 @@ interface SwapView {
   target: number | null;
 }
 
+/**
+ * A press on the page that has not been released yet.
+ *
+ * Keeping the start point and the time is what separates a click from the release that ends a long
+ * press: on a phone the browser finishes a long press with `pointerup` (or `pointercancel`) over the
+ * very same cell, and treating that as a click cleared the selection the context menu had just made.
+ */
+interface Press {
+  slot: number;
+  x: number;
+  y: number;
+  at: number;
+}
+
+/** How far (CSS px) a "click" may wander before it stops counting as one. */
+const CLICK_DRIFT_PX = 8;
+
+/** A press held longer than this is a long press (the platform's own threshold), never a click. */
+const LONG_PRESS_MS = 450;
+
 /** What the pointer is over, when nothing is being dragged. */
 type Hover =
   | { kind: "slot"; slot: number }
@@ -253,7 +273,7 @@ export function CanvasStage(props: CanvasStageProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
-  const pressedSlot = useRef<number | null>(null);
+  const press = useRef<Press | null>(null);
 
   const [hover, setHover] = useState<Hover>(null);
   const [gesture, setGesture] = useState<Gesture | null>(null);
@@ -644,6 +664,29 @@ export function CanvasStage(props: CanvasStageProps) {
     };
   }, [gesture, engine, onRefresh, onStatus, updatePageDrag]);
 
+  /** Close the context menu and put the framing back to centred for its cell. */
+  const resetMenuSlot = useCallback(
+    (slot: number) => {
+      engine.resetCrop(slot);
+      setMenu(null);
+      onRefresh();
+      onStatus({ kind: "info", text: "Zoom and pan reset to centred." });
+    },
+    [engine, onRefresh, onStatus],
+  );
+
+  /** Close the context menu and prune its cell out of the grid. */
+  const deleteMenuSlot = useCallback(
+    (slot: number) => {
+      engine.removeSlot(slot);
+      setMenu(null);
+      onSelect(null);
+      onRefresh();
+      onStatus({ kind: "success", text: "Photo removed — its neighbour took the space." });
+    },
+    [engine, onSelect, onRefresh, onStatus],
+  );
+
   const onPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (disabled || event.button !== 0) return;
     const canvas = canvasRef.current;
@@ -656,7 +699,7 @@ export function CanvasStage(props: CanvasStageProps) {
       const clicked = slotAt(snapshot, position.x, position.y);
       if (clicked && clicked.slot !== pendingSwap) {
         event.preventDefault();
-        pressedSlot.current = null;
+        press.current = null;
         commitSwap(pendingSwap, clicked.slot);
         return;
       }
@@ -697,7 +740,9 @@ export function CanvasStage(props: CanvasStageProps) {
     }
 
     const slot = slotAt(snapshot, position.x, position.y);
-    pressedSlot.current = slot ? slot.slot : null;
+    press.current = slot
+      ? { slot: slot.slot, x: event.clientX, y: event.clientY, at: performance.now() }
+      : null;
     setMenu(null);
     if (!slot) {
       // Pressing the page around the cells drops the armed swap too, like any other toggle.
@@ -731,19 +776,30 @@ export function CanvasStage(props: CanvasStageProps) {
     // Divider/page releases are handled by the window listener above.
     if (gesture) return;
 
-    const pressed = pressedSlot.current;
-    pressedSlot.current = null;
-    if (pressed === null) return;
+    const started = press.current;
+    press.current = null;
+    if (!started) return;
+    // Everything below refuses to treat a release as a click. A phone ends a long press with a
+    // release over the same cell: without these guards it read as "click the selected photo", which
+    // cleared the selection the context menu had just made — and left the menu fighting the click.
+    if (menu) return;
+    // A mouse click is quick and deliberate; a finger is not, and the long press belongs to the
+    // context menu. Only the touch paths need the held-too-long guard.
+    if (event.pointerType !== "mouse" && performance.now() - started.at > LONG_PRESS_MS) return;
+    if (Math.hypot(event.clientX - started.x, event.clientY - started.y) > CLICK_DRIFT_PX) return;
+
     const position = point(event);
     const slot = slotAt(snapshot, position.x, position.y);
-    if (!slot || slot.slot !== pressed) {
-      onSelect(null);
-      return;
-    }
+    if (!slot || slot.slot !== started.slot) return;
     // A click only ever selects: swapping is the ⇄ button's job (armed by a click or dragged onto
     // another photo), so a click sequence can never move a photo by accident. Clicking the selected
     // cell again clears the selection.
-    onSelect(selected === pressed ? null : pressed);
+    onSelect(selected === started.slot ? null : started.slot);
+  };
+
+  /** A cancelled pointer (the browser took the touch for its own gesture) is never a click. */
+  const onPointerCancel = () => {
+    press.current = null;
   };
 
   // ---------------------------------------------------------------- icon gestures
@@ -958,22 +1014,42 @@ export function CanvasStage(props: CanvasStageProps) {
     if (x !== menu.x || y !== menu.y) setMenu({ ...menu, x, y });
   }, [menu]);
 
-  const onContextMenu = (event: ReactPointerEvent<HTMLCanvasElement> | React.MouseEvent) => {
-    event.preventDefault();
-    // The menu owns the moment: an armed swap would otherwise swallow the press that picks a menu
-    // item, and the strip stays hidden while it is open.
-    setPendingSwap(null);
+  /**
+   * Open the context menu for a cell.
+   *
+   * # What it does
+   * Selects the cell and anchors the menu at the pointer. Opening a menu ends whatever gesture was
+   * running: on a phone the long press often starts on one of the cell's own buttons, and a gesture
+   * left running under the menu would keep moving the photo behind it.
+   *
+   * # How to use
+   * Called from the canvas's `contextmenu` handler (cell under the pointer) and from the icon
+   * strip's (the pressed cell, which is what a finger usually lands on).
+   */
+  const openMenu = (
+    slot: number | null,
+    event: { clientX: number; clientY: number },
+  ) => {
     // The press that opened this menu is not a click: its release must not run the cell click logic
     // and undo the selection the menu just made.
-    pressedSlot.current = null;
-    const position = point(event);
-    const slot = slotAt(snapshot, position.x, position.y);
-    if (!slot) {
+    press.current = null;
+    // An armed swap would swallow the press that picks a menu item, and the strip stays hidden while
+    // the menu is open.
+    setPendingSwap(null);
+    setGesture(null);
+    if (slot === null) {
       setMenu(null);
       return;
     }
-    onSelect(slot.slot);
-    setMenu({ x: event.clientX, y: event.clientY, slot: slot.slot });
+    onSelect(slot);
+    setMenu({ x: event.clientX, y: event.clientY, slot });
+  };
+
+  const onContextMenu = (event: ReactPointerEvent<HTMLCanvasElement> | React.MouseEvent) => {
+    event.preventDefault();
+    const position = point(event);
+    const slot = slotAt(snapshot, position.x, position.y);
+    openMenu(slot ? slot.slot : null, event);
   };
 
   // ---------------------------------------------------------------- render
@@ -1069,7 +1145,7 @@ export function CanvasStage(props: CanvasStageProps) {
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
-          onPointerCancel={onPointerUp}
+          onPointerCancel={onPointerCancel}
           onContextMenu={onContextMenu}
           aria-label="Collage page"
           role="img"
@@ -1080,6 +1156,13 @@ export function CanvasStage(props: CanvasStageProps) {
             className={`pc-icon-strip ${swapArmed ? "is-armed" : ""}`}
             style={stripStyle}
             onPointerDown={(event) => event.stopPropagation()}
+            onContextMenu={(event) => {
+              // A finger long-presses the middle of a photo — exactly where these buttons sit — so the
+              // menu has to be reachable from here too, not only from the bare canvas.
+              event.preventDefault();
+              event.stopPropagation();
+              openMenu(stripSlot.slot, event);
+            }}
           >
             <button
               type="button"
@@ -1153,14 +1236,21 @@ export function CanvasStage(props: CanvasStageProps) {
 
       {menu && (
         <div className="pc-menu" ref={menuRef} style={{ left: menu.x, top: menu.y }}>
+          {/*
+           * Items act on the press, not on `click`. Every other control in this editor works from
+           * pointer events, and a phone does not always deliver a `click` for a tap that follows a
+           * long press: the menu would close with the action never run. `onClick` stays as the
+           * keyboard path (Enter/Space on a focused item); the two cannot both fire because the
+           * press already closed the menu.
+           */}
           <button
             type="button"
-            onClick={() => {
-              engine.resetCrop(menu.slot);
-              setMenu(null);
-              onRefresh();
-              onStatus({ kind: "info", text: "Zoom and pan reset to centred." });
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              resetMenuSlot(menu.slot);
             }}
+            onClick={() => resetMenuSlot(menu.slot)}
           >
             Reset zoom &amp; pan
           </button>
@@ -1168,16 +1258,12 @@ export function CanvasStage(props: CanvasStageProps) {
             type="button"
             className="is-danger"
             disabled={snapshot.slots.length <= 1}
-            onClick={() => {
-              engine.removeSlot(menu.slot);
-              setMenu(null);
-              onSelect(null);
-              onRefresh();
-              onStatus({
-                kind: "success",
-                text: "Photo removed — its neighbour took the space.",
-              });
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              deleteMenuSlot(menu.slot);
             }}
+            onClick={() => deleteMenuSlot(menu.slot)}
           >
             Delete photo
           </button>
